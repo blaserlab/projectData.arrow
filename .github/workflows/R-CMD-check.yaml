@@ -27,10 +27,10 @@ jobs:
           - {os: ubuntu-latest,  r: 'release', arrow: 'current',    timeout: 60}
           - {os: windows-latest, r: 'release', arrow: 'current',    timeout: 60}
           - {os: macos-latest,   r: 'release', arrow: 'current',    timeout: 60}
-          # Linux is pinned to an Ubuntu release libarrow binaries exist for; if none
-          # is downloadable arrow builds libarrow from source, which is why the
-          # timeout is long.
-          - {os: ubuntu-22.04,   r: 'release', arrow: '14.0.0.2',   timeout: 150}
+          # Arrow 14.0.0.2 does not compile against R 4.6 (it uses C API entry points
+          # R 4.6 removed; seen in the first run), so the pinned job uses R 4.5.
+          # Ubuntu 22.04 has a downloadable libarrow binary for this Arrow version.
+          - {os: ubuntu-22.04,   r: '4.5',     arrow: '14.0.0.2',   timeout: 150}
     env:
       GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
       R_KEEP_PKG_SOURCE: yes
@@ -48,10 +48,11 @@ jobs:
 
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
-          extra-packages: any::rcmdcheck, any::callr, any::pkgload, any::dplyr, any::withr, any::testthat
+          extra-packages: any::rcmdcheck, any::callr, any::pkgload, any::dplyr, any::withr, any::testthat, any::xml2
           needs: check
 
-      # install_version() replaces the current Arrow that was just resolved.
+      # install_version() replaces the current Arrow that was just resolved. It does
+      # not fail when compilation fails, so the next step asserts the version.
       - name: Install Arrow 14.0.0.2
         if: matrix.config.arrow != 'current'
         run: Rscript -e 'install.packages("remotes"); remotes::install_version("arrow", version = "${{ matrix.config.arrow }}", upgrade = "never")'
