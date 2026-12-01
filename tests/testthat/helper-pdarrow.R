@@ -50,9 +50,11 @@ fixture_df <- function() {
   )
 }
 
-# Files on disk, relative to `dir`, with sizes, as a state fingerprint.
+# Files on disk, relative to `dir`, with checksums, as a state fingerprint. The
+# persistent lock file is not package state: it exists once any writer has run.
 fingerprint <- function(dir) {
   rel <- list.files(dir, recursive = TRUE, all.files = TRUE, include.dirs = TRUE, no.. = TRUE)
+  rel <- setdiff(rel, ".projectData.arrow-lock")
   full <- file.path(dir, rel)
   is_dir <- dir.exists(full)
   md5 <- rep(NA_character_, length(rel))
@@ -166,4 +168,65 @@ child_env <- function() {
   pkgdir <- find.package("projectData.arrow")
   installed <- file.exists(file.path(pkgdir, "Meta", "package.rds"))
   c(callr::rcmd_safe_env(), PDARROW_SRC = if (installed) "" else pkgdir)
+}
+
+# A state fingerprint of selected paths below the package.
+fingerprint_of <- function(pkg, rel) {
+  full <- file.path(pkg, rel)
+  if (dir.exists(full)) fingerprint(full) else unname(tools::md5sum(full))
+}
+
+# Staging directories and other leftovers; the persistent lock file is expected.
+leftovers <- function(pkg) {
+  setdiff(list.files(pkg, all.files = TRUE, no.. = TRUE, pattern = "^\\.projectData\\.arrow-"),
+          ".projectData.arrow-lock")
+}
+
+# Starts an independent R process running `body(pkg, ...)` against the same
+# package source as the test, loading the working tree or the installed adapter.
+#
+# `body` must be self-contained: its environment is replaced by the global
+# environment, because a closure that kept its test environment would carry a
+# reference to whichever copy of the adapter the child deserialized first (an
+# older installed one), not the copy the child then loads for this run.
+start_writer <- function(pkg, body, args = list()) {
+  environment(body) <- globalenv()
+  callr::r_bg(function(pkg, body, args) {
+    src <- Sys.getenv("PDARROW_SRC")
+    if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)
+    do.call(body, c(list(pkg), args))
+  }, list(pkg, body, args), libpath = .libPaths(), env = child_env())
+}
+
+wait_for <- function(path, procs = list(), timeout = 120) {
+  deadline <- Sys.time() + timeout
+  while (!file.exists(path)) {
+    if (Sys.time() > deadline) return(FALSE)
+    if (length(procs) && !any(vapply(procs, function(p) p$is_alive(), NA))) return(file.exists(path))
+    Sys.sleep(0.05)
+  }
+  TRUE
+}
+
+# Runs `body(pkg, ...)` in a fresh process that hangs at a fault point, waits for it
+# to get there, kills it and returns once it is dead.
+kill_at <- function(pkg, fault, body, args = list()) {
+  signal <- tempfile("signal-")
+  fault$signal <- signal
+  fault$mode <- "hang"
+  environment(body) <- globalenv()
+  p <- start_writer(pkg, function(pkg, fault, body, args) {
+    options(projectData.arrow.fault = fault)
+    do.call(body, c(list(pkg), args))
+  }, list(fault, body, args))
+  reached <- wait_for(signal, list(p))
+  if (!reached) {
+    diagnostics <- if (p$is_alive()) p$read_error() else tryCatch(p$read_all_error(), error = function(e) "")
+    p$kill()
+    fail(paste0("the process never reached '", fault$at, "': ", paste(utils::tail(diagnostics, 5L), collapse = " ")))
+  }
+  p$kill()
+  p$wait(30000)
+  expect_false(p$is_alive())
+  invisible(p)
 }

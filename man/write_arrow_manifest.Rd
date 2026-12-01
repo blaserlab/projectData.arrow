@@ -4,16 +4,26 @@
 \alias{write_arrow_manifest}
 \title{Reconcile the manifest with the Arrow resources in a data package}
 \usage{
-write_arrow_manifest(package_dir = ".")
+write_arrow_manifest(package_dir = ".", prune_stale = FALSE)
 }
 \arguments{
 \item{package_dir}{The data package source directory.}
+
+\item{prune_stale}{If \code{TRUE}, delete stale records of this adapter. Only a
+record that names one of this adapter's loaders and points at its own
+\verb{extdata/<resource>.pdarrow} directory is eligible, and only when that
+directory or \verb{data/<resource>.rda} is missing. Records of other adapters,
+hand-written records for other loaders, and records of resources that
+exist but fail validation are never removed. Removed records are listed in
+the result and in a message. Resource files are never deleted, and
+the other records, with their hand-written fields, are kept.}
 }
 \value{
 Invisibly, a data frame with one row per resource and the columns
 \code{resource}, \code{status} (\code{"added"}, \code{"updated"}, \code{"unchanged"}, \code{"removed"},
 \code{"skipped"} or \code{"conflict"}) and \code{detail}, with attributes \code{manifest}
-(the manifest path) and \code{written} (whether the file changed).
+(the manifest path) and \code{written} (whether the file changed). \code{"removed"}
+occurs only with \code{prune_stale = TRUE}.
 }
 \description{
 Scans \verb{inst/extdata/*.pdarrow} for valid, marked resources that have a
@@ -24,8 +34,17 @@ preserved. The function is idempotent: a second run leaves the manifest
 byte-for-byte unchanged.
 }
 \details{
-Stale records for this adapter (no resource directory, or no placeholder)
-are reported with a warning of class \code{projectData.arrow_stale} and dropped.
+A record of this adapter whose resource directory or placeholder is missing
+is \emph{stale}. Stale records are never dropped implicitly: the call (and
+\code{\link[=save_arrow_dataset]{save_arrow_dataset()}}, for any resource in the same package) stops with an
+error of class \code{projectData.arrow_stale_manifest} before anything is
+written, naming each resource, the path that is missing and the remedies.
+The manifest is left byte for byte as it was. A record can be missing
+files because a checkout is incomplete, so restoring the files is usually
+the right fix. Pass \code{prune_stale = TRUE} to delete the records on purpose.
+A missing record for a valid, marked resource that has its placeholder is
+still added automatically.
+
 Resources that cannot be registered, and conflicts with entries owned by
 someone else, are reported with warnings and left alone. A malformed
 manifest aborts the call before anything is written.

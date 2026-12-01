@@ -28,9 +28,15 @@ projectData.arrow::write_arrow_manifest(package_dir = ".")
 ```
 
 Saves write `inst/extdata/<name>.pdarrow/`, a small placeholder `data/<name>.rda`
-and a record in `inst/projectData/manifest.dcf` in one transaction. Add
-`Suggests: projectData.arrow` to the data package and `^\.projectData\.arrow-`
-to its `.Rbuildignore`.
+and a record in `inst/projectData/manifest.dcf` in one transaction, serialized
+by an operating-system lock on the persistent file `.projectData.arrow-lock`
+(leave it in place). Add `Suggests: projectData.arrow` to the data package,
+`^\.projectData\.arrow-` to its `.Rbuildignore` and `.projectData.arrow-*` to
+its `.gitignore`.
+
+A manifest record of this adapter whose files are missing is kept, and stops
+`write_arrow_manifest()` and `save_arrow_dataset()` with an explanation; delete
+such records deliberately with `write_arrow_manifest(prune_stale = TRUE)`.
 
 ## Consuming
 

@@ -43,7 +43,8 @@ package demonstrably owns.}
 \value{
 Invisibly, a list with \code{name}, \code{package}, \code{directory},
 \code{placeholder}, \code{manifest}, \code{manifest_status}, \code{replaced},
-\code{removed_stale}, \code{format} and \code{access}.
+\code{removed_stale} (always empty: a save never removes records, see
+\code{\link[=write_arrow_manifest]{write_arrow_manifest()}}), \code{format} and \code{access}.
 }
 \description{
 Authors an Arrow resource inside a data package \emph{source} directory. The
@@ -113,6 +114,23 @@ on anything else: for delimited text \code{delimiter} (one character), \code{quo
 strings and \code{"NA"} read as null. A schema for delimited text should be
 declared with \code{schema}; otherwise it is inferred from the start of each
 file at authoring time, checked across fragments and then stored.
+
+With \code{header = TRUE}, the header row of every file is checked at authoring
+(using the delimiter, quote and \code{skip_rows} you gave) and must list exactly
+the physical columns of the schema, in the same order. Partition fields
+that come from directory names are not columns of the files and are not
+expected in the header. A mismatch in any file, not only the first, aborts
+the save before anything is written. With \code{header = FALSE} there is nothing
+to compare; to ignore a header row you do not want to match, skip it with
+\code{skip_rows} and set \code{header = FALSE}. This check covers structure only.
+Values are validated against the declared types only in the first rows
+(the first parser block) of each file, to keep authoring bounded. A value
+that cannot be converted, further into a file, is therefore not found at
+authoring or when the Dataset is retrieved (which stays lazy). It surfaces
+as an Arrow conversion error at the first query that scans that value,
+possibly long after the package was built; column projection and partition
+pruning can avoid it. Declare \code{string} for a column you cannot vouch for, or
+validate the files first.
 }
 
 \section{Safety}{
@@ -121,11 +139,27 @@ Saves are staged and verified before any file in the package is touched. A
 failed or interrupted save is rolled back, immediately or by the next writer.
 Only a resource this package can demonstrably show it wrote is ever
 replaced, and then only with \code{overwrite = TRUE}. Foreign placeholders,
-conflicting manifest owners and malformed manifests abort the save before
-anything is written. Concurrent writers are serialized by a lock directory
-at the package root (\code{.projectData.arrow-lock}); staging directories are
-named \verb{.projectData.arrow-stage-*}. Add \verb{^\\\\.projectData\\\\.arrow-} to
-\code{.Rbuildignore}.
+conflicting manifest owners, malformed manifests and manifest records of
+this adapter whose resource files are missing abort the save before
+anything is written (see \code{\link[=write_arrow_manifest]{write_arrow_manifest()}} for the last).
+
+Concurrent writers, in this and in other R processes, are serialized by an
+operating-system file lock on \code{.projectData.arrow-lock} at the package root,
+taken before any recovery and held until the transaction is cleaned up. The
+system releases the lock when its holder exits, however it exits, so a
+killed writer never leaves a stale lock; a writer waits up to
+\code{getOption("projectData.arrow.lock_timeout", 30)} seconds and then fails
+naming the lock file. The lock file is persistent and empty: leave it in
+place. Staging directories, which hold the write-ahead journal and the
+backups of an unfinished save, are named \verb{.projectData.arrow-stage-*}. A
+later writer undoes an unfinished save from its journal before doing
+anything else. Journals store paths relative to the package, so a copied
+package recovers itself and never touches the original; a journal that
+cannot be shown to belong to the package it is found in (for example one
+written by version 0.0.0.9001 with absolute paths, in a package that was
+copied or moved) is left untouched, and the writer stops with instructions.
+Add \verb{^\\\\.projectData\\\\.arrow-} to \code{.Rbuildignore} and
+\verb{.projectData.arrow-*} to \code{.gitignore}.
 }
 
 \examples{

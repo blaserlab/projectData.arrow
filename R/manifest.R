@@ -186,7 +186,9 @@ descriptor_key <- function(d) {
   d[c("resource", "loader", "source", "objects", "options", "title", "help_topic", "recorded_class", "adapter")]
 }
 
-plan_manifest <- function(existing, found) {
+# `prune_stale = FALSE` keeps stale records of this adapter and lists them in
+# `$stale`, for the caller to refuse; `TRUE` drops them and reports "removed".
+plan_manifest <- function(existing, found, prune_stale = FALSE) {
   descriptors <- existing
   report <- list()
   add_report <- function(resource, status, detail = "") {
@@ -200,8 +202,10 @@ plan_manifest <- function(existing, found) {
     }
     NA_character_
   }
+  # Eligible for pruning: a record of this adapter that points at its own canonical
+  # resource directory, where the directory or the placeholder is gone.
   stale <- vapply(descriptors, function(d) {
-    if (!mine(d)) return(NA_character_)
+    if (!mine(d) || !identical(d$source, paste0("extdata/", d$resource, resource_suffix))) return(NA_character_)
     row <- match(d$resource, found$resource)
     if (is.na(row)) {
       paste0("no resource directory inst/extdata/", d$resource, resource_suffix)
@@ -211,9 +215,20 @@ plan_manifest <- function(existing, found) {
       NA_character_
     }
   }, "")
-  for (i in which(!is.na(stale))) add_report(descriptors[[i]]$resource, "removed", stale[[i]])
-  removed_for_placeholder <- vapply(descriptors, function(d) d$resource, "")[grepl("^no placeholder", stale)]
-  descriptors <- descriptors[is.na(stale)]
+  ids <- vapply(descriptors, function(d) d$resource, "")
+  no_placeholder <- grepl("^no placeholder", stale)
+  stale_table <- data.frame(
+    resource = ids[!is.na(stale)], loader = vapply(descriptors, function(d) d$loader, "")[!is.na(stale)],
+    reason = stale[!is.na(stale)],
+    expected = ifelse(no_placeholder, paste0("data/", ids, ".rda"), paste0("inst/extdata/", ids, resource_suffix))[!is.na(stale)],
+    stringsAsFactors = FALSE
+  )
+  removed_for_placeholder <- character()
+  if (prune_stale) {
+    for (i in which(!is.na(stale))) add_report(descriptors[[i]]$resource, "removed", stale[[i]])
+    removed_for_placeholder <- ids[no_placeholder]
+    descriptors <- descriptors[is.na(stale)]
+  }
   for (i in seq_len(nrow(found))) {
     r <- found[i, , drop = FALSE]
     if (!identical(r$status, "discovered")) {
@@ -247,7 +262,23 @@ plan_manifest <- function(existing, found) {
   } else {
     data.frame(resource = character(), status = character(), detail = character(), stringsAsFactors = FALSE)
   }
-  list(descriptors = descriptors, report = report)
+  list(descriptors = descriptors, report = report, stale = stale_table)
+}
+
+# Stale records are never dropped implicitly. Refuses, before anything is written,
+# with each resource, the path that is missing and the ways out.
+refuse_stale <- function(plan, root) {
+  stale <- plan$stale
+  if (!nrow(stale)) return(invisible())
+  manifest_error(
+    "The manifest records Arrow resources whose files are missing, so nothing was written or changed:\n",
+    paste0("  '", stale$resource, "' (", stale$loader, "): expected '", file.path(root, stale$expected),
+           "' (", stale$reason, ")", collapse = "\n"), "\n",
+    "Restore the missing file(s), for example from version control, and run again. To delete these records ",
+    "on purpose, run write_arrow_manifest(package_dir = \"", root, "\", prune_stale = TRUE); that removes only ",
+    "stale records of this adapter and keeps everything else.",
+    class = "projectData.arrow_stale_manifest"
+  )
 }
 
 plan_changes <- function(plan) any(plan$report$status %in% changed_statuses)
@@ -301,14 +332,6 @@ report_manifest_changes <- function(plan, written, warn = TRUE, except = charact
     ), collapse = "\n"))
   }
   if (warn) {
-    removed <- report[report$status == "removed", , drop = FALSE]
-    if (nrow(removed)) {
-      warning(structure(class = c("projectData.arrow_stale", "warning", "condition"), list(
-        message = paste0("Stale manifest records for this adapter were dropped:\n",
-                         paste0("  ", removed$resource, ": ", removed$detail, collapse = "\n")),
-        call = NULL
-      )))
-    }
     for (status in c("skipped", "conflict")) {
       rows <- report[report$status == status, , drop = FALSE]
       if (!nrow(rows)) next

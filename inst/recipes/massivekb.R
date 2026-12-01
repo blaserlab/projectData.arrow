@@ -26,6 +26,19 @@
 #   build$report
 #   massivekb_query_report("massivekbData")     # after installing the data package
 #
+# What the reports claim. Two kinds of entries are kept apart:
+#   * agreement: exact equality of the Parquet package with the independently
+#     streamed TSV tally (row counts, per-group counts, the query result). These
+#     are assertions and must hold on every machine.
+#   * measurements / performance: bytes, seconds, peak memory and the Linux
+#     read counter. They depend on hardware, cache state and platform, are never
+#     asserted, and are NA where the platform does not provide them.
+# Partition pruning is NOT measured. `eligibility` counts the fragments and bytes
+# whose Hive directory name (charge=<n>) matches the query's charge filter; that
+# is what a scan may skip, not what it skipped. Observed pruning would need an
+# execution-level measurement (a trace of the files actually opened), which this
+# recipe does not take.
+#
 # The data package is created outside Git; keep the work directory and the
 # package source out of version control.
 
@@ -133,10 +146,13 @@ massivekb_build <- function(tsv, work_dir, package_dir, name = "psms",
                         recursive = TRUE, full.names = TRUE)
   report <- list(
     source = source_record, input_rows = tally$rows, output_rows = output_rows,
-    input_bytes = source_record$bytes, parquet_bytes = sum(file.size(payload)), parquet_files = length(payload),
     groups_agree = isTRUE(all(merged$n_tsv == merged$n_parquet, na.rm = FALSE)),
     published_psms = published_psms, difference_from_published = tally$rows - published_psms,
-    gate_min_rows = min_rows, timing = timing, arrow_version = as.character(utils::packageVersion("arrow"))
+    gate_min_rows = min_rows, arrow_version = as.character(utils::packageVersion("arrow")),
+    measurements = list(
+      input_bytes = source_record$bytes, parquet_bytes = sum(file.size(payload)), parquet_files = length(payload),
+      timing = timing
+    )
   )
   report$gate_passed <- report$input_rows >= min_rows && report$input_rows == report$output_rows && report$groups_agree
   saveRDS(report, file.path(work_dir, "build-report.rds"))
@@ -147,45 +163,64 @@ massivekb_build <- function(tsv, work_dir, package_dir, name = "psms",
   list(report = report, authored = authored)
 }
 
-peak_rss_kb <- function() {
-  if (!file.exists("/proc/self/status")) return(NA_real_)
-  line <- grep("^VmHWM:", readLines("/proc/self/status", warn = FALSE), value = TRUE)
+# Linux only. VmHWM is the peak resident set of the whole process, including what
+# was resident before the query. NA where /proc is not available.
+peak_rss_kb <- function(path = "/proc/self/status") {
+  if (!file.exists(path)) return(NA_real_)
+  line <- grep("^VmHWM:", readLines(path, warn = FALSE), value = TRUE)
+  if (!length(line)) return(NA_real_)
   as.numeric(gsub("\\D", "", line))
 }
 
-read_bytes <- function() {
-  if (!file.exists("/proc/self/io")) return(NA_real_)
-  line <- grep("^rchar:", readLines("/proc/self/io", warn = FALSE), value = TRUE)
+# Linux only: the `rchar` field of /proc/self/io, a running total of the bytes the
+# process asked read-like system calls for. It counts reads served from the page
+# cache and reads of anything (libraries, metadata), not just bytes that came off
+# storage, so it is not "bytes read from disk" and not evidence of which fragments
+# were opened. NA where the file is not available (macOS, Windows, restricted /proc).
+proc_io_rchar <- function(path = "/proc/self/io") {
+  if (!file.exists(path)) return(NA_real_)
+  line <- tryCatch(grep("^rchar:", readLines(path, warn = FALSE), value = TRUE), error = function(e) character())
+  if (!length(line)) return(NA_real_)
   as.numeric(gsub("\\D", "", line))
 }
 
-# Runs the declared query in a fresh process against an installed data package. The
-# returned `correct` entries are assertions; `performance` is hardware dependent.
+# Runs the declared query in a fresh process against an installed data package.
+# Returns the query result and three separate parts: `agreement` (exact-match
+# assertions against the TSV tally, NULL without a tally), `eligibility` (what the
+# directory names make eligible for the filter; not observed pruning) and
+# `performance` (hardware dependent; never asserted).
 massivekb_query_report <- function(package, lib = NULL, charge = 2L, tally = NULL, name = "psms") {
-  out <- callr::r(function(package, name, charge, peak_rss_kb, read_bytes) {
+  out <- callr::r(function(package, name, charge, peak_rss_kb, proc_io_rchar) {
     projectData::data_config(messages = FALSE)
     projectData::data_attach(package)
     ds <- get(name)
     files <- ds$files
-    selected <- grepl(paste0("(^|/)charge=", charge, "/"), files)
+    eligible <- grepl(paste0("(^|/)charge=", charge, "/"), files)
     charge_value <- charge
-    io0 <- read_bytes()
+    rchar0 <- proc_io_rchar()
     t0 <- proc.time()[["elapsed"]]
     res <- dplyr::collect(dplyr::count(dplyr::filter(ds, charge == charge_value), source_file, sort = TRUE))
     elapsed <- proc.time()[["elapsed"]] - t0
-    list(result = as.data.frame(res), performance = list(
-      elapsed_seconds = elapsed, peak_rss_kb = peak_rss_kb(), read_bytes = read_bytes() - io0
-    ), pruning = list(files_total = length(files), files_selected = sum(selected),
-                     bytes_total = sum(file.size(files)), bytes_selected = sum(file.size(files[selected]))))
-  }, list(package, name, charge, peak_rss_kb, read_bytes), libpath = c(lib, .libPaths()), show = FALSE)
-  correct <- NULL
+    list(
+      result = as.data.frame(res),
+      performance = list(
+        elapsed_seconds = elapsed, peak_rss_kb = peak_rss_kb(),
+        rchar_delta_bytes = proc_io_rchar() - rchar0
+      ),
+      eligibility = list(
+        fragments_total = length(files), eligible_fragments = sum(eligible),
+        bytes_total = sum(file.size(files)), eligible_bytes = sum(file.size(files[eligible]))
+      )
+    )
+  }, list(package, name, charge, peak_rss_kb, proc_io_rchar), libpath = c(lib, .libPaths()), show = FALSE)
+  agreement <- NULL
   if (!is.null(tally)) {
     want <- tally$by_group[tally$by_group$charge == as.character(charge), c("source_file", "n")]
     got <- out$result
     got <- got[order(got$source_file), ]
     want <- want[order(want$source_file), ]
-    correct <- list(rows_returned = nrow(got), exact_match = isTRUE(all.equal(
+    agreement <- list(rows_returned = nrow(got), exact_match = isTRUE(all.equal(
       as.numeric(got$n), want$n, check.attributes = FALSE)) && identical(got$source_file, want$source_file))
   }
-  c(out, list(correct = correct))
+  c(out, list(agreement = agreement))
 }

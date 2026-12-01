@@ -35,7 +35,10 @@ test_that("the recipe builds, counts and queries a fixture, and agrees with the 
   expect_true(rep$groups_agree)
   expect_true(rep$gate_passed)
   expect_equal(rep$source$md5, unname(tools::md5sum(tsv)))
-  expect_equal(rep$parquet_files, 3L)
+  expect_equal(rep$measurements$parquet_files, 3L)
+  expect_equal(rep$measurements$input_bytes, file.size(tsv))
+  # Agreement and measurements are separate entries; counts and agreement are not under `measurements`.
+  expect_false(any(c("input_rows", "output_rows", "groups_agree") %in% names(rep$measurements)))
 
   # The gate refuses a snapshot below the manuscript threshold.
   expect_warning(
@@ -47,10 +50,35 @@ test_that("the recipe builds, counts and queries a fixture, and agrees with the 
   demo$demo_install(pkg, lib)
   tally <- recipe$massivekb_tally(tsv, "z_col", "filename")
   q <- recipe$massivekb_query_report("massivekbFixture", lib = c(lib, adapter_lib()), charge = 2L, tally = tally)
-  expect_true(q$correct$exact_match)
-  expect_equal(q$pruning$files_selected, 1L)
-  expect_lt(q$pruning$bytes_selected, q$pruning$bytes_total)
+  # Exact agreement with the TSV tally is an assertion, independent of any measurement.
+  expect_true(q$agreement$exact_match)
+  # Counts derived from charge=<n> directory names are eligibility, not observed pruning.
+  expect_equal(q$eligibility$eligible_fragments, 1L)
+  expect_lt(q$eligibility$eligible_bytes, q$eligibility$bytes_total)
+  expect_equal(q$eligibility$fragments_total, 3L)
+  expect_false(any(grepl("prun|selected", names(unlist(q)), ignore.case = TRUE)))
+  # Performance values are measurements: numeric where the platform provides them, NA otherwise.
   expect_true(is.numeric(q$performance$elapsed_seconds))
+  expect_named(q$performance, c("elapsed_seconds", "peak_rss_kb", "rchar_delta_bytes"))
+  if (file.exists("/proc/self/io")) {
+    expect_gt(q$performance$rchar_delta_bytes, 0)
+  } else {
+    expect_true(is.na(q$performance$rchar_delta_bytes))
+  }
+})
+
+test_that("platform counters are explicitly missing, not zero, where the platform lacks them", {
+  expect_true(is.na(recipe$proc_io_rchar(file.path(withr::local_tempdir(), "no-such-file"))))
+  expect_true(is.na(recipe$peak_rss_kb(file.path(withr::local_tempdir(), "no-such-file"))))
+  # A file without the field is also missing, and a present field is read as numbers only.
+  f <- tempfile()
+  writeLines(c("wchar: 5"), f)
+  expect_true(is.na(recipe$proc_io_rchar(f)))
+  writeLines(c("rchar: 1234", "wchar: 5"), f)
+  expect_equal(recipe$proc_io_rchar(f), 1234)
+  writeLines(c("VmHWM:\t  4096 kB"), f)
+  expect_equal(recipe$peak_rss_kb(f), 4096)
+  expect_false(exists("read_bytes", envir = recipe))
 })
 
 test_that("the full MassIVE-KB build is opt-in", {

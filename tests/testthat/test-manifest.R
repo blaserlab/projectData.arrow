@@ -122,27 +122,123 @@ test_that("malformed manifests are rejected before any write", {
   }
 })
 
-test_that("write_arrow_manifest warns about stale records, skips unplaceable resources and drops stale ones", {
-  pkg <- new_pkg()
+manifest_bytes <- function(pkg) readBin(file.path(pkg, "inst/projectData/manifest.dcf"), "raw", 1e6)
+
+# A package with another adapter's record and a hand-written title, and two
+# resources of this adapter.
+mixed_package <- function(env = parent.frame()) {
+  pkg <- new_pkg(env = env)
+  dir.create(file.path(pkg, "inst", "extdata", "cells"), recursive = TRUE)
+  dir.create(file.path(pkg, "data"))
+  cells <- "cells"
+  save(cells, file = file.path(pkg, "data", "cells.rda"))
   save_quiet(df, "a", package_dir = pkg)
   save_quiet(df, "b", package_dir = pkg)
+  path <- file.path(pkg, "inst/projectData/manifest.dcf")
+  writeLines(c(
+    readLines(path), "",
+    "Resource: cells", "Loader: projectData.Seurat::seurat", "Source: extdata/cells", "Objects: cells",
+    "Title: Hand written title", "AdapterPackage: projectData.Seurat"
+  ), path)
+  pkg
+}
+
+test_that("a stale record stops write_arrow_manifest before anything changes and names the fix", {
+  pkg <- mixed_package()
   unlink(res_dir(pkg, "a"), recursive = TRUE)
-  expect_warning(res <- manifest_quiet(pkg), class = "projectData.arrow_stale")
-  expect_equal(res$status[res$resource == "a"], "removed")
-  expect_false("Resource: a" %in% manifest_text(pkg))
+  before <- fingerprint(pkg)
+  bytes <- manifest_bytes(pkg)
+  err <- expect_error(manifest_quiet(pkg), class = "projectData.arrow_stale_manifest")
+  msg <- conditionMessage(err)
+  expect_match(msg, "'a'", fixed = TRUE)
+  expect_match(msg, file.path("inst", "extdata", "a.pdarrow"), fixed = TRUE)
+  expect_match(msg, "prune_stale = TRUE", fixed = TRUE)
+  expect_no_match(msg, "'b'")
+  expect_equal(manifest_bytes(pkg), bytes)
+  expect_equal(fingerprint(pkg), before)
 
-  # A resource whose placeholder was deleted is not registered either.
+  # A missing placeholder is stale too, with its own expected path.
   file.remove(file.path(pkg, "data", "b.rda"))
-  expect_warning(manifest_quiet(pkg), class = "projectData.arrow_stale")
-  expect_false(file.exists(file.path(pkg, "inst/projectData/manifest.dcf")))
+  before <- fingerprint(pkg)
+  err <- expect_error(manifest_quiet(pkg), class = "projectData.arrow_stale_manifest")
+  expect_match(conditionMessage(err), file.path("data", "b.rda"), fixed = TRUE)
+  expect_match(conditionMessage(err), "'a'", fixed = TRUE)
+  expect_equal(fingerprint(pkg), before)
+  expect_equal(manifest_bytes(pkg), bytes)
+})
 
-  # A marked resource without a placeholder is skipped, with a reason.
+test_that("an unrelated save in a package with a stale record is refused and writes nothing", {
+  pkg <- mixed_package()
+  unlink(res_dir(pkg, "a"), recursive = TRUE)
+  before <- fingerprint(pkg)
+  err <- expect_error(save_quiet(df, "fresh", package_dir = pkg), class = "projectData.arrow_stale_manifest")
+  expect_match(conditionMessage(err), "'a'", fixed = TRUE)
+  expect_equal(fingerprint(pkg), before)
+  expect_false(dir.exists(res_dir(pkg, "fresh")))
+  expect_equal(list.files(pkg, all.files = TRUE, pattern = "^\\.projectData\\.arrow-stage"), character())
+
+  # Overwriting the stale record's own resource repairs it.
+  expect_no_error(save_quiet(df, "a", package_dir = pkg))
+  expect_no_error(save_quiet(df, "fresh", package_dir = pkg))
+})
+
+test_that("prune_stale deletes only stale records of this adapter and keeps the rest", {
+  pkg <- mixed_package()
+  unlink(res_dir(pkg, "a"), recursive = TRUE)
+  file.remove(file.path(pkg, "data", "b.rda"))
+  expect_error(write_arrow_manifest(pkg, prune_stale = NA), "prune_stale")
+  res <- manifest_quiet(pkg, prune_stale = TRUE)
+  expect_equal(sort(res$resource[res$status == "removed"]), c("a", "b"))
+  expect_true(attr(res, "written"))
+  txt <- manifest_text(pkg)
+  expect_equal(grep("^Resource:", txt, value = TRUE), "Resource: cells")
+  expect_true(all(c("Title: Hand written title", "Loader: projectData.Seurat::seurat") %in% txt))
+  # Files are never deleted: the valid resource directory for b remains.
+  expect_true(dir.exists(res_dir(pkg, "b")))
+  # Idempotent, and the package is usable again.
+  # b's directory is still there without its placeholder, so it is reported as skipped.
+  expect_warning(again <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+  expect_false(attr(again, "written"))
+  expect_warning(manifest_quiet(pkg), class = "projectData.arrow_skipped")
+  expect_no_error(save_quiet(df, "c", package_dir = pkg))
+})
+
+test_that("pruning handles a stale record in the last position and an only record", {
   pkg <- new_pkg()
-  save_quiet(df, "c", package_dir = pkg)
-  file.remove(file.path(pkg, "data", "c.rda"))
-  file.remove(file.path(pkg, "inst/projectData/manifest.dcf"))
-  expect_warning(res <- manifest_quiet(pkg), class = "projectData.arrow_skipped")
-  expect_equal(res$status, "skipped")
+  save_quiet(df, "keep", package_dir = pkg)
+  save_quiet(df, "last", package_dir = pkg)
+  txt <- manifest_text(pkg)
+  expect_equal(utils::tail(grep("^Resource:", txt, value = TRUE), 1L), "Resource: last")
+  unlink(res_dir(pkg, "last"), recursive = TRUE)
+  before <- manifest_bytes(pkg)
+  expect_error(manifest_quiet(pkg), class = "projectData.arrow_stale_manifest")
+  expect_equal(manifest_bytes(pkg), before)
+  res <- manifest_quiet(pkg, prune_stale = TRUE)
+  expect_equal(res$status[res$resource == "last"], "removed")
+  expect_equal(grep("^Resource:", manifest_text(pkg), value = TRUE), "Resource: keep")
+  expect_true(all(c("Loader: projectData.arrow::dataset", "RecordedClass: Dataset") %in% manifest_text(pkg)))
+
+  # With the only record gone, the manifest file is removed rather than left empty.
+  unlink(res_dir(pkg, "keep"), recursive = TRUE)
+  manifest_quiet(pkg, prune_stale = TRUE)
+  expect_false(file.exists(file.path(pkg, "inst/projectData/manifest.dcf")))
+})
+
+test_that("pruning does not remove records that are not stale records of this adapter", {
+  pkg <- new_pkg()
+  save_quiet(df, "a", package_dir = pkg)
+  path <- file.path(pkg, "inst/projectData/manifest.dcf")
+  writeLines(c(
+    readLines(path), "",
+    # Our loader, but pointing somewhere other than its own resource directory.
+    "Resource: custom", "Loader: projectData.arrow::dataset", "Source: extdata/elsewhere", "Objects: custom",
+    "",
+    "Resource: gone", "Loader: someone::else", "Source: extdata/gone.pdarrow", "Objects: gone"
+  ), path)
+  bytes <- manifest_bytes(pkg)
+  res <- manifest_quiet(pkg, prune_stale = TRUE)
+  expect_false("removed" %in% res$status)
+  expect_equal(manifest_bytes(pkg), bytes)
 })
 
 test_that("only a demonstrably owned resource is replaced, and only with overwrite", {

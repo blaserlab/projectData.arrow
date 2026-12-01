@@ -1,3 +1,66 @@
+# projectData.arrow 0.0.0.9002
+
+## Transactions and locking
+
+* Rollback can be interrupted and repeated. Each undo step is decided from what
+  is on disk, not from how far the journal says the previous attempt got, so a
+  recovery killed right after it restored the old resource no longer deletes it
+  on the next attempt (0.0.0.9001 did). The manifest is backed up and the
+  backup verified by checksum before anything changes, and restored only from a
+  verified backup. If restoration cannot finish, the journal and backups are
+  kept and the writer stops with the staging directory named.
+* Journals are versioned (format 2), carry package-relative paths and the
+  package name, and are validated in full, including every resolved path
+  (links and Windows junctions included), before recovery changes anything. A
+  copied package recovers itself and never touches the original.
+  **Journals from 0.0.0.9001** (absolute paths, no header) are recovered only
+  when every path lies inside the package they are found in; for a copied or
+  moved package, or any journal that cannot be validated, recovery stops with
+  nothing changed, leaves the staging directory intact and says how to proceed.
+* The package lock is an operating-system file lock (new import: filelock) on
+  the persistent file `.projectData.arrow-lock`, taken before recovery and held
+  until cleanup, for `save_arrow_dataset()` and `write_arrow_manifest()` alike.
+  A killed holder cannot leave a stale lock. The wait is bounded by
+  `options(projectData.arrow.lock_timeout)` (30 seconds) and the timeout names
+  the lock file. A lock *directory* left by 0.0.0.9001 is honoured while its
+  owner lives and removed afterwards. Add `.projectData.arrow-*` to `.gitignore`
+  (and keep `^\.projectData\.arrow-` in `.Rbuildignore`).
+
+## Manifest (user-visible)
+
+* Stale records are no longer dropped silently. A record of this adapter whose
+  resource directory or placeholder is missing now makes `write_arrow_manifest()`
+  and every `save_arrow_dataset()` in that package stop, before writing, with
+  an error of class `projectData.arrow_stale_manifest` that names the resource,
+  the missing path and the remedies. The manifest stays byte for byte as it was.
+  The old `projectData.arrow_stale` warning is gone.
+* New `write_arrow_manifest(prune_stale = TRUE)` deletes such records on
+  purpose. Only records of this adapter's loaders that point at their own
+  `extdata/<resource>.pdarrow` are eligible; other adapters' records and
+  hand-written fields are kept, and files are never deleted.
+  `save_arrow_dataset()` returns `removed_stale` as an empty vector.
+* A missing record for a valid owned resource is still reconstructed.
+
+## Delimited text
+
+* With a declared `schema` and `header = TRUE`, every fragment's header row is
+  read with the configured delimiter, quoting and `skip_rows` and must list the
+  schema's file columns in order (partition fields from directory names are not
+  expected). Mismatches in any fragment are rejected at authoring. Values are
+  still validated only near the start of each file; a later value that does not
+  convert surfaces as an Arrow error at the first query that scans it, and
+  retrieval stays lazy. This is now documented.
+
+## MassIVE-KB recipe
+
+* Counts and bytes taken from `charge=<n>` directory names are reported as
+  `eligible_fragments` and `eligible_bytes` (under `eligibility`), not as
+  observed pruning, which the recipe does not measure. `read_bytes` is now
+  `rchar_delta_bytes`, the Linux `/proc/self/io` `rchar` counter (bytes
+  requested of read calls, including cached reads), `NA` elsewhere. Agreement
+  with the TSV tally (`agreement`, `groups_agree`) is reported separately from
+  `performance` and `measurements`.
+
 # projectData.arrow 0.0.0.9001
 
 * First implementation of the adapter, following `projectData-arrow-design.md`.

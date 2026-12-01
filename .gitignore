@@ -14,3 +14,4 @@ inst/data-raw/regenerated_git_commands.R
 .RData
 .quarto
 ci-logs
+.projectData.arrow-*

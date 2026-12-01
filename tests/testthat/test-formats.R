@@ -260,3 +260,105 @@ test_that("a declared schema must agree with Parquet and IPC files", {
   expect_error(save_quiet(file.path(inputs, "data.parquet"), "badschema", package_dir = pkg, schema = bad),
                "does not match the files")
 })
+
+# ---- delimited text: header and value guarantees -------------------------------------
+
+csv_dir <- function(files, env = parent.frame()) {
+  dir <- withr::local_tempdir(.local_envir = env)
+  for (nm in names(files)) {
+    path <- file.path(dir, nm)
+    dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+    writeLines(files[[nm]], path)
+  }
+  dir
+}
+
+ab_schema <- function() arrow::schema(a = arrow::int32(), b = arrow::utf8())
+
+test_that("every header-bearing fragment must match the declared schema's names and order", {
+  pkg <- new_pkg()
+  before <- fingerprint(pkg)
+  fixtures <- list(
+    swapped = list(c1.csv = c("a,b", "1,x"), c2.csv = c("b,a", "y,2")),
+    renamed = list(c1.csv = c("a,b", "1,x"), c2.csv = c("a,c", "2,y")),
+    short = list(c1.csv = c("a,b", "1,x"), c2.csv = c("a", "2")),
+    extra = list(c1.csv = c("a,b", "1,x"), c2.csv = c("a,b,c", "2,y,z")),
+    # Names that merely look right to a reader that ignored the header (all strings).
+    late_of_many = list(c1.csv = c("a,b", "1,x"), c2.csv = c("a,b", "2,y"), c3.csv = c("b,a", "z,3"))
+  )
+  for (nm in names(fixtures)) {
+    dir <- csv_dir(fixtures[[nm]])
+    expect_error(save_quiet(dir, nm, package_dir = pkg, schema = ab_schema()), class = "projectData.arrow_schema_error")
+    expect_equal(fingerprint(pkg), before)
+  }
+  err <- expect_error(save_quiet(csv_dir(fixtures$swapped), "msg", package_dir = pkg, schema = ab_schema()),
+                      class = "projectData.arrow_schema_error")
+  expect_match(conditionMessage(err), "c2.csv", fixed = TRUE)
+  expect_match(conditionMessage(err), "(b, a)", fixed = TRUE)
+
+  # Agreeing headers are accepted, and the data are read by name position as declared.
+  ok <- csv_dir(list(c1.csv = c("a,b", "1,x"), c2.csv = c("a,b", "2,y")))
+  save_quiet(ok, "ok", package_dir = pkg, schema = ab_schema())
+  expect_equal(sort(collect_any(open_saved(pkg, "ok"))$a), 1:2)
+})
+
+test_that("the header check honours the delimiter, quoting and skipped rows", {
+  pkg <- new_pkg()
+  sch <- ab_schema()
+  # A delimiter other than the default: "a,b" is one column named "a,b" under ";".
+  bad <- csv_dir(list(f.csv = c("a,b", "1;x")))
+  expect_error(save_quiet(bad, "semi_bad", package_dir = pkg, schema = sch, parse_options = list(delimiter = ";")),
+               class = "projectData.arrow_schema_error")
+  good <- csv_dir(list(f.csv = c("a;b", "1;x")))
+  save_quiet(good, "semi", package_dir = pkg, schema = sch, parse_options = list(delimiter = ";"))
+  # Quoted names are unquoted before comparison.
+  quoted <- csv_dir(list(f.csv = c("\"a\",\"b\"", "1,x")))
+  save_quiet(quoted, "quoted", package_dir = pkg, schema = sch)
+  # The header is the row after the skipped ones, in every fragment.
+  skipped <- csv_dir(list(f1.csv = c("preamble", "a,b", "1,x"), f2.csv = c("preamble", "b,a", "y,2")))
+  expect_error(save_quiet(skipped, "skip_bad", package_dir = pkg, schema = sch, parse_options = list(skip_rows = 1L)),
+               class = "projectData.arrow_schema_error", regexp = "f2.csv")
+  skipped_ok <- csv_dir(list(f1.csv = c("preamble", "a,b", "1,x"), f2.csv = c("preamble", "a,b", "2,y")))
+  save_quiet(skipped_ok, "skip_ok", package_dir = pkg, schema = sch, parse_options = list(skip_rows = 1L))
+  expect_equal(sort(collect_any(open_saved(pkg, "skip_ok"))$a), 1:2)
+})
+
+test_that("headerless files and partition fields from directory names are not checked against a header", {
+  pkg <- new_pkg()
+  sch <- ab_schema()
+  # No header row: there is nothing to compare, and the first line is data.
+  headerless <- csv_dir(list(f.csv = c("1,x", "2,y")))
+  save_quiet(headerless, "nohdr", package_dir = pkg, schema = sch, parse_options = list(header = FALSE))
+  expect_equal(sort(collect_any(open_saved(pkg, "nohdr"))$a), 1:2)
+  # A header row that is to be ignored is skipped, not matched.
+  ignored <- csv_dir(list(f.csv = c("Col A,Col B", "1,x")))
+  save_quiet(ignored, "ignored", package_dir = pkg, schema = sch, parse_options = list(header = FALSE, skip_rows = 1L))
+  expect_equal(collect_any(open_saved(pkg, "ignored"))$b, "x")
+
+  # `part` lives in the directory name, so the file header lists only a and b.
+  with_part <- arrow::schema(a = arrow::int32(), b = arrow::utf8(), part = arrow::int32())
+  parted <- csv_dir(list("part=1/f.csv" = c("a,b", "1,x"), "part=2/f.csv" = c("a,b", "2,y")))
+  save_quiet(parted, "parted", package_dir = pkg, schema = with_part, partitioning = "hive")
+  expect_equal(sort(collect_any(open_saved(pkg, "parted"))$part), 1:2)
+  # ...and a fragment that repeats the key as a column is wrong, in any fragment.
+  clash <- csv_dir(list("part=1/f.csv" = c("a,b", "1,x"), "part=2/f.csv" = c("part,a,b", "2,2,y")))
+  expect_error(save_quiet(clash, "clash", package_dir = pkg, schema = with_part, partitioning = "hive"),
+               class = "projectData.arrow_schema_error", regexp = "part=2/f.csv")
+})
+
+test_that("a value that cannot be converted beyond the first parser block surfaces at the first scan that reads it", {
+  pkg <- new_pkg()
+  # ~6.6 MB, far past the first block; the bad value is the last line.
+  rows <- c("a,b", rep("1234567,xx", 600000L), "oops,y")
+  dir <- csv_dir(list(big.csv = rows))
+  before <- fingerprint(pkg)
+  # Authoring validates only the start of each file, so it succeeds...
+  expect_no_error(save_quiet(dir, "late", package_dir = pkg, schema = ab_schema()))
+  # ...and retrieval stays lazy: no error until a query scans the offending value.
+  ds <- expect_no_error(open_saved(pkg, "late"))
+  expect_s3_class(ds, "Dataset")
+  expect_error(dplyr::collect(dplyr::summarise(ds, total = sum(a))), "invalid value")
+  # The same file with its bad value inside the validated start is rejected at authoring.
+  early <- csv_dir(list(early.csv = c("a,b", "oops,y", rep("1234567,xx", 10L))))
+  expect_error(save_quiet(early, "early", package_dir = pkg, schema = ab_schema()), class = "projectData.arrow_schema_error")
+})

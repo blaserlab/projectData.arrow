@@ -143,6 +143,45 @@ establish_physical_schema <- function(paths, rel, format, parse_options, user_sc
   schemas[[1L]]
 }
 
+# The fields of the header row of a delimited file, read as data by the same
+# Arrow reader the Dataset will use (so with the stored delimiter, quoting and
+# skipped rows), as text columns of the width the declared schema expects. Only
+# the first parser block is read. Returns NULL if the row cannot be read at
+# that width, and character() if the file has no row after the skipped ones.
+csv_header_fields <- function(path, parse_options, expected) {
+  as_text <- do.call(arrow::schema, lapply(expected, function(n) arrow::field(n, arrow::utf8())))
+  parse_options$header <- FALSE
+  first <- tryCatch(
+    arrow::as_arrow_table(utils::head(fragment_factory(path, "csv", parse_options, as_text)$Finish(schema = as_text), 1L)),
+    error = function(e) NULL
+  )
+  if (is.null(first)) return(NULL)
+  if (first$num_rows < 1L) return(character())
+  vapply(as.data.frame(first), function(v) if (is.na(v[[1L]])) "<empty>" else as.character(v[[1L]]), "", USE.NAMES = FALSE)
+}
+
+# A Dataset built with a declared schema skips the header row without reading
+# it, so it cannot tell what the file called its columns. Compare every
+# fragment's own header with the physical schema (partition fields excluded).
+check_csv_headers <- function(paths, rel, parse_options, expected) {
+  if (!isTRUE(parse_options$header)) return(invisible())
+  for (i in seq_along(paths)) {
+    got <- csv_header_fields(paths[[i]], parse_options, expected)
+    if (!identical(got, expected)) {
+      save_error(
+        "The header of fragment '", rel[[i]], "' does not match the declared `schema`: ",
+        if (is.null(got)) paste0("it does not have the ", length(expected), " column(s) the schema declares")
+        else paste0("the file has (", paste(got, collapse = ", "), ")"),
+        " but the schema's file columns are (", paste(expected, collapse = ", "), "), in this order. ",
+        "Fix the file or the `schema`; if the first row is not a header to match, use ",
+        "`parse_options = list(header = FALSE, skip_rows = <rows to skip>)`. Nothing was written.",
+        class = "projectData.arrow_schema_error"
+      )
+    }
+  }
+  invisible()
+}
+
 combine_schema <- function(physical, partition_types) {
   fields <- c(
     lapply(names(physical), function(f) physical$GetFieldByName(f)),
@@ -322,6 +361,7 @@ build_resource <- function(plan, name, stage) {
       }
     }
     file_schema <- if (identical(plan$format, "csv")) user_physical else NULL
+    if (!is.null(file_schema)) check_csv_headers(staged, rel, plan$parse, names(file_schema))
     physical <- establish_physical_schema(staged, rel, plan$format, plan$parse, file_schema)
     if (!is.null(user_physical) && !identical(plan$format, "csv")) {
       if (!physical$Equals(user_physical, check_metadata = FALSE)) {

@@ -59,16 +59,49 @@
 #' declared with `schema`; otherwise it is inferred from the start of each
 #' file at authoring time, checked across fragments and then stored.
 #'
+#' With `header = TRUE`, the header row of every file is checked at authoring
+#' (using the delimiter, quote and `skip_rows` you gave) and must list exactly
+#' the physical columns of the schema, in the same order. Partition fields
+#' that come from directory names are not columns of the files and are not
+#' expected in the header. A mismatch in any file, not only the first, aborts
+#' the save before anything is written. With `header = FALSE` there is nothing
+#' to compare; to ignore a header row you do not want to match, skip it with
+#' `skip_rows` and set `header = FALSE`. This check covers structure only.
+#' Values are validated against the declared types only in the first rows
+#' (the first parser block) of each file, to keep authoring bounded. A value
+#' that cannot be converted, further into a file, is therefore not found at
+#' authoring or when the Dataset is retrieved (which stays lazy). It surfaces
+#' as an Arrow conversion error at the first query that scans that value,
+#' possibly long after the package was built; column projection and partition
+#' pruning can avoid it. Declare `string` for a column you cannot vouch for, or
+#' validate the files first.
+#'
 #' @section Safety:
 #' Saves are staged and verified before any file in the package is touched. A
 #' failed or interrupted save is rolled back, immediately or by the next writer.
 #' Only a resource this package can demonstrably show it wrote is ever
 #' replaced, and then only with `overwrite = TRUE`. Foreign placeholders,
-#' conflicting manifest owners and malformed manifests abort the save before
-#' anything is written. Concurrent writers are serialized by a lock directory
-#' at the package root (`.projectData.arrow-lock`); staging directories are
-#' named `.projectData.arrow-stage-*`. Add `^\\.projectData\\.arrow-` to
-#' `.Rbuildignore`.
+#' conflicting manifest owners, malformed manifests and manifest records of
+#' this adapter whose resource files are missing abort the save before
+#' anything is written (see [write_arrow_manifest()] for the last).
+#'
+#' Concurrent writers, in this and in other R processes, are serialized by an
+#' operating-system file lock on `.projectData.arrow-lock` at the package root,
+#' taken before any recovery and held until the transaction is cleaned up. The
+#' system releases the lock when its holder exits, however it exits, so a
+#' killed writer never leaves a stale lock; a writer waits up to
+#' `getOption("projectData.arrow.lock_timeout", 30)` seconds and then fails
+#' naming the lock file. The lock file is persistent and empty: leave it in
+#' place. Staging directories, which hold the write-ahead journal and the
+#' backups of an unfinished save, are named `.projectData.arrow-stage-*`. A
+#' later writer undoes an unfinished save from its journal before doing
+#' anything else. Journals store paths relative to the package, so a copied
+#' package recovers itself and never touches the original; a journal that
+#' cannot be shown to belong to the package it is found in (for example one
+#' written by version 0.0.0.9001 with absolute paths, in a package that was
+#' copied or moved) is left untouched, and the writer stops with instructions.
+#' Add `^\\.projectData\\.arrow-` to `.Rbuildignore` and
+#' `.projectData.arrow-*` to `.gitignore`.
 #'
 #' @param x A path to a file or directory, or a data.frame, Arrow Table,
 #'   RecordBatch or Dataset.
@@ -87,7 +120,8 @@
 #'
 #' @return Invisibly, a list with `name`, `package`, `directory`,
 #'   `placeholder`, `manifest`, `manifest_status`, `replaced`,
-#'   `removed_stale`, `format` and `access`.
+#'   `removed_stale` (always empty: a save never removes records, see
+#'   [write_arrow_manifest()]), `format` and `access`.
 #'
 #' @seealso [write_arrow_manifest()], [projectData_loaders()]
 #' @examples
@@ -139,6 +173,7 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
                stringsAsFactors = FALSE)
   )
   manifest_plan <- plan_manifest(existing, found)
+  refuse_stale(manifest_plan, root)
   own <- manifest_plan$report[manifest_plan$report$resource == name & manifest_plan$report$status == "conflict", ]
   if (nrow(own)) {
     save_error("Cannot register '", name, "' in the manifest: ", own$detail, ". Nothing was written.",
@@ -181,7 +216,7 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
     name = name, package = package, directory = dest,
     placeholder = file.path(root, "data", paste0(name, ".rda")), manifest = manifest,
     manifest_status = status, replaced = target$replaced,
-    removed_stale = manifest_plan$report$resource[manifest_plan$report$status == "removed"],
+    removed_stale = character(),
     format = plan$format, access = plan$access
   ))
 }
@@ -195,18 +230,36 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
 #' preserved. The function is idempotent: a second run leaves the manifest
 #' byte-for-byte unchanged.
 #'
-#' Stale records for this adapter (no resource directory, or no placeholder)
-#' are reported with a warning of class `projectData.arrow_stale` and dropped.
+#' A record of this adapter whose resource directory or placeholder is missing
+#' is *stale*. Stale records are never dropped implicitly: the call (and
+#' [save_arrow_dataset()], for any resource in the same package) stops with an
+#' error of class `projectData.arrow_stale_manifest` before anything is
+#' written, naming each resource, the path that is missing and the remedies.
+#' The manifest is left byte for byte as it was. A record can be missing
+#' files because a checkout is incomplete, so restoring the files is usually
+#' the right fix. Pass `prune_stale = TRUE` to delete the records on purpose.
+#' A missing record for a valid, marked resource that has its placeholder is
+#' still added automatically.
+#'
 #' Resources that cannot be registered, and conflicts with entries owned by
 #' someone else, are reported with warnings and left alone. A malformed
 #' manifest aborts the call before anything is written.
 #'
 #' @param package_dir The data package source directory.
+#' @param prune_stale If `TRUE`, delete stale records of this adapter. Only a
+#'   record that names one of this adapter's loaders and points at its own
+#'   `extdata/<resource>.pdarrow` directory is eligible, and only when that
+#'   directory or `data/<resource>.rda` is missing. Records of other adapters,
+#'   hand-written records for other loaders, and records of resources that
+#'   exist but fail validation are never removed. Removed records are listed in
+#'   the result and in a message. Resource files are never deleted, and
+#'   the other records, with their hand-written fields, are kept.
 #'
 #' @return Invisibly, a data frame with one row per resource and the columns
 #'   `resource`, `status` (`"added"`, `"updated"`, `"unchanged"`, `"removed"`,
 #'   `"skipped"` or `"conflict"`) and `detail`, with attributes `manifest`
-#'   (the manifest path) and `written` (whether the file changed).
+#'   (the manifest path) and `written` (whether the file changed). `"removed"`
+#'   occurs only with `prune_stale = TRUE`.
 #'
 #' @seealso [save_arrow_dataset()]
 #' @examples
@@ -217,7 +270,8 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
 #' write_arrow_manifest(package_dir = pkg)
 #' unlink(pkg, recursive = TRUE)
 #' @export
-write_arrow_manifest <- function(package_dir = ".") {
+write_arrow_manifest <- function(package_dir = ".", prune_stale = FALSE) {
+  if (!is_flag(prune_stale)) save_error("`prune_stale` must be TRUE or FALSE.")
   root <- check_package_source(package_dir, call = sys.call())
   manifest <- manifest_path(root)
   lock <- acquire_lock(root)
@@ -230,7 +284,8 @@ write_arrow_manifest <- function(package_dir = ".") {
   recover_interrupted(root)
 
   existing <- read_existing_manifest(manifest)
-  plan <- plan_manifest(existing, discover_owned_resources(root))
+  plan <- plan_manifest(existing, discover_owned_resources(root), prune_stale = prune_stale)
+  if (!prune_stale) refuse_stale(plan, root)
   written <- FALSE
   if (plan_changes(plan)) {
     stage <- tempfile(stage_prefix, tmpdir = root)
