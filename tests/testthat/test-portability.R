@@ -88,6 +88,18 @@ test_that("missing, extra and resized fragments are caught from the inventory al
   expect_true(check(dir))
 })
 
+test_that("a missing fragment is reported as missing when the resource sits behind a linked ancestor", {
+  skip_if_no_dir_links()
+  dir <- tamperable()
+  base <- withr::local_tempdir()
+  link <- file.path(base, "alias")
+  expect_true(local_dir_link(dirname(dir), link))
+  via <- file.path(link, basename(dir))
+  frag <- list.files(file.path(via, "payload"), recursive = TRUE, full.names = TRUE)[[1L]]
+  file.remove(frag)
+  expect_match(check(via), "missing payload")
+})
+
 test_that("stored paths that are not plain relative paths under payload/ are refused", {
   dir <- tamperable()
   for (evil in c("../psms.pdarrow/pdarrow.dcf", "/etc/passwd", "C:/Windows/win.ini", "\\\\server\\share\\x",

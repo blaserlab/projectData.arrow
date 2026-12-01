@@ -142,7 +142,8 @@ local_readonly_tree <- function(dir, env = parent.frame()) {
   if (is_windows()) {
     icacls <- function(...) suppressWarnings(system2("icacls", c(...), stdout = TRUE, stderr = TRUE))
     win <- shQuote(normalizePath(dir, winslash = "\\"), "cmd")
-    icacls(win, "/deny", "*S-1-1-0:(OI)(CI)(W,DC)", "/T", "/C")
+    # Specific rights: the generic W also denies SYNCHRONIZE, which blocks reading.
+    icacls(win, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD,WEA,WA,DC)", "/T", "/C")
     withr::defer(icacls(win, "/remove:d", "*S-1-1-0", "/T", "/C"), envir = env)
   } else {
     Sys.chmod(all_paths(), "555")

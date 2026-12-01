@@ -29,7 +29,19 @@ is_plain_relative <- function(paths) {
   nzchar(paths) & !bad_form & !bad_segment
 }
 
-real_path <- function(paths) normalizePath(paths, winslash = "/", mustWork = FALSE)
+# normalizePath() resolves links only for paths that exist (macOS /var is a link
+# to /private/var), so a missing path is resolved through its nearest existing
+# parent. Otherwise a missing file would look like it lies outside its own directory.
+real_path <- function(paths) {
+  one <- function(p) {
+    if (is.na(p)) return(NA_character_)
+    if (file.exists(p) || is_symlink(p)) return(normalizePath(p, winslash = "/", mustWork = FALSE))
+    parent <- dirname(p)
+    if (identical(parent, p) || identical(parent, ".")) return(normalizePath(p, winslash = "/", mustWork = FALSE))
+    file.path(sub("/+$", "", one(parent)), basename(p))
+  }
+  vapply(paths, one, "", USE.NAMES = FALSE)
+}
 
 is_inside <- function(paths, dir, windows = .Platform$OS.type == "windows") {
   real_dir <- real_path(dir)

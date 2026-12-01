@@ -29,7 +29,7 @@ test_that("manifest reconciliation is idempotent to the byte", {
   manifest_quiet(pkg)
   expect_equal(readBin(file.path(pkg, "inst/projectData/manifest.dcf"), "raw", 1e5), first)
   expect_s3_class(res, "data.frame")
-  expect_equal(attr(res, "manifest"), file.path(normalizePath(pkg), "inst/projectData/manifest.dcf"))
+  expect_equal(attr(res, "manifest"), file.path(normalizePath(pkg, winslash = "/"), "inst/projectData/manifest.dcf"))
 })
 
 test_that("a missing owned record is reconciled back from a valid marked resource", {
