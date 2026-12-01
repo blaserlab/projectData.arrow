@@ -106,8 +106,8 @@ test_that("the base data() placeholder prints retrieval instructions with neithe
 })
 
 test_that("a session without the adapter still resolves ordinary datasets", {
-  skip_on_os("windows")
   skip_if_not_installed("callr")
+  skip_if_no_dir_links()
   m <- mixed_install()
   # A library holding projectData and its dependencies but not this adapter or arrow.
   db <- utils::installed.packages(lib.loc = .libPaths())
@@ -115,7 +115,7 @@ test_that("a session without the adapter still resolves ordinary datasets", {
   mini <- tempfile("mini-lib-")
   dir.create(mini)
   for (p in setdiff(c("projectData", deps), rownames(utils::installed.packages(priority = "base")))) {
-    file.symlink(find.package(p), file.path(mini, p))
+    expect_true(local_dir_link(find.package(p), file.path(mini, p)))
   }
   out <- callr::r(function() {
     projectData::data_config(messages = FALSE)
@@ -134,9 +134,9 @@ test_that("a session without the adapter still resolves ordinary datasets", {
   expect_match(out$error, "projectData.arrow")
 })
 
-test_that("the installed package relocates, reads from a read-only symlinked library with the source gone", {
-  skip_on_os("windows")
+test_that("the installed package relocates, reads from a read-only linked library with the source gone", {
   skip_if_not_installed("callr")
+  skip_if_no_dir_links()
   base <- withr::local_tempdir()
   work <- file.path(base, "authoring work")
   dir.create(work)
@@ -146,13 +146,13 @@ test_that("the installed package relocates, reads from a read-only symlinked lib
   dir.create(lib_b)
   file.copy(file.path(lib_a, "demoArrowData"), lib_b, recursive = TRUE)
   unlink(c(work, lib_a), recursive = TRUE)
+  expect_false(dir.exists(work))
   link <- file.path(base, "linked lib")
-  skip_if(!isTRUE(file.symlink(lib_b, link)), "symbolic links unavailable")
+  expect_true(local_dir_link(lib_b, link))
   everything <- function() list.files(lib_b, recursive = TRUE, all.files = TRUE, include.dirs = TRUE, full.names = TRUE)
-  Sys.chmod(everything(), "555")
-  withr::defer(Sys.chmod(c(lib_b, everything()), "755"))
   before <- fingerprint(lib_b)
   mtimes <- file.mtime(everything())
+  local_readonly_tree(lib_b)
   elsewhere <- withr::local_tempdir()
   out <- fresh(link, function(wd) {
     setwd(wd)
@@ -167,6 +167,26 @@ test_that("the installed package relocates, reads from a read-only symlinked lib
   expect_equal(out$events, 4L)
   expect_equal(fingerprint(lib_b), before)
   expect_equal(file.mtime(everything()), mtimes)
+})
+
+test_that("a relocated installation without any link or read-only mode works from another directory", {
+  skip_if_not_installed("callr")
+  base <- withr::local_tempdir()
+  work <- file.path(base, "authoring work")
+  dir.create(work)
+  lib_a <- file.path(base, "lib a")
+  suppressMessages(demo$demo_data_package(work, lib_a))
+  lib_b <- file.path(base, "relocated lib")
+  dir.create(lib_b)
+  file.copy(file.path(lib_a, "demoArrowData"), lib_b, recursive = TRUE)
+  unlink(c(work, lib_a), recursive = TRUE)
+  out <- fresh(lib_b, function(wd) {
+    setwd(wd)
+    projectData::data_config(messages = FALSE)
+    projectData::data_attach("demoArrowData")
+    list(n = nrow(dplyr::collect(psms)), events = nrow(as.data.frame(events)))
+  }, list(withr::local_tempdir()))
+  expect_equal(out, list(n = 5L, events = 4L))
 })
 
 test_that("Dataset resources do their I/O at scan time, Table resources at first access", {

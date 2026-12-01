@@ -134,7 +134,7 @@ read_resource <- function(dir) {
 # ---- cheap validation (metadata and file names only; never opens a reader) ----
 
 check_resource <- function(dir, name, mode = NULL) {
-  if (is_symlink(dir)) return("the resource directory is a symbolic link")
+  if (is_link(dir)) return("the resource directory is a symbolic link")
   if (!dir.exists(dir)) return("the resource directory does not exist")
   real <- real_path(dir)
   r <- read_resource(dir)

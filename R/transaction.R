@@ -49,6 +49,11 @@ fault_point <- function(label) {
   fault <- getOption("projectData.arrow.fault")
   if (!is.null(fault) && identical(fault$at, label)) {
     if (identical(fault$mode, "exit")) quit(save = "no", status = 7L, runLast = FALSE)
+    # Lets a test terminate this process from outside at a known point.
+    if (identical(fault$mode, "hang")) {
+      file.create(fault$signal)
+      Sys.sleep(600)
+    }
     abort_pdarrow("Injected fault at '", label, "'.", class = "projectData.arrow_injected_fault")
   }
   invisible()

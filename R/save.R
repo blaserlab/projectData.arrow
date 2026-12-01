@@ -293,7 +293,7 @@ check_save_targets <- function(root, name, overwrite, existing) {
 # At least two independent pieces of evidence that this package wrote `dest`.
 resource_ownership <- function(dest, name, record, has_placeholder) {
   refuse <- function(reason) list(owned = FALSE, reason = reason)
-  if (is_symlink(dest)) return(refuse("it is a symbolic link"))
+  if (is_link(dest)) return(refuse("it is a symbolic link"))
   if (!dir.exists(dest)) return(refuse("it is not a directory"))
   tree <- list_tree(dest)
   odd <- tree[tree$kind %in% c("symlink", "other"), "path"]

@@ -1,0 +1,82 @@
+# Three-platform check of the package against current Arrow, plus a Linux job
+# pinned to Arrow 14.0.0.2, the declared floor. Each job writes the environment
+# it ran on (OS, architecture, R, projectData and Arrow versions, Arrow
+# capabilities) to the log and step summary, runs the installed-package tests
+# strictly (tools/run-installed-tests.R: any skip not on its allowlist fails),
+# and then R CMD check --no-manual on the built tarball. The full MassIVE-KB
+# download and benchmark are not part of this workflow.
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+name: R-CMD-check
+
+permissions: read-all
+
+jobs:
+  R-CMD-check:
+    runs-on: ${{ matrix.config.os }}
+    name: ${{ matrix.config.os }} (R ${{ matrix.config.r }}, arrow ${{ matrix.config.arrow }})
+    timeout-minutes: ${{ matrix.config.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - {os: ubuntu-latest,  r: 'release', arrow: 'current',    timeout: 60}
+          - {os: windows-latest, r: 'release', arrow: 'current',    timeout: 60}
+          - {os: macos-latest,   r: 'release', arrow: 'current',    timeout: 60}
+          # Linux is pinned to an Ubuntu release libarrow binaries exist for; if none
+          # is downloadable arrow builds libarrow from source, which is why the
+          # timeout is long.
+          - {os: ubuntu-22.04,   r: 'release', arrow: '14.0.0.2',   timeout: 150}
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      R_KEEP_PKG_SOURCE: yes
+      # Runs the tests that CRAN skips (installed-package integration).
+      NOT_CRAN: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.config.r }}
+          use-public-rspm: true
+
+      - uses: r-lib/actions/setup-pandoc@v2
+
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::rcmdcheck, any::callr, any::pkgload, any::dplyr, any::withr, any::testthat
+          needs: check
+
+      # install_version() replaces the current Arrow that was just resolved.
+      - name: Install Arrow 14.0.0.2
+        if: matrix.config.arrow != 'current'
+        run: Rscript -e 'install.packages("remotes"); remotes::install_version("arrow", version = "${{ matrix.config.arrow }}", upgrade = "never")'
+
+      - name: Environment and Arrow capabilities
+        run: Rscript tools/ci-diagnostics.R ${{ matrix.config.arrow != 'current' && format('--expect-arrow={0}', matrix.config.arrow) || '' }}
+
+      - name: Installed-package tests (strict)
+        run: Rscript tools/run-installed-tests.R
+
+      - uses: r-lib/actions/check-r-package@v2
+        with:
+          args: 'c("--no-manual")'
+          build_args: 'c("--no-manual")'
+          upload-snapshots: true
+          upload-results: true
+
+      - name: Verify Arrow after check
+        if: matrix.config.arrow != 'current'
+        run: Rscript tools/ci-diagnostics.R --expect-arrow=${{ matrix.config.arrow }}
+
+      - name: Upload integration diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-${{ matrix.config.os }}-arrow-${{ matrix.config.arrow }}
+          path: ci-logs
+          if-no-files-found: ignore

@@ -12,6 +12,8 @@ new_pkg <- function(name = "tpkg", env = parent.frame()) {
   pkg
 }
 
+manifest_text <- function(pkg) readLines(file.path(pkg, "inst", "projectData", "manifest.dcf"))
+
 save_quiet <- function(...) suppressMessages(save_arrow_dataset(...))
 manifest_quiet <- function(...) suppressMessages(write_arrow_manifest(...))
 
@@ -80,12 +82,81 @@ fresh <- function(libs, fn, args = list()) {
   callr::r(fn, args = args, libpath = c(libs, adapter_lib(), .libPaths()), show = FALSE)
 }
 
-skip_if_no_links <- function() {
-  skip_on_os("windows")
-  tmp <- tempfile()
-  dir.create(tmp)
-  withr::defer(unlink(tmp, recursive = TRUE))
-  skip_if(!isTRUE(suppressWarnings(file.symlink(tmp, tempfile()))), "symbolic links unavailable")
+is_windows <- function() .Platform$OS.type == "windows"
+
+# A directory link: a symbolic link on Unix, a junction on Windows (no privilege needed).
+make_dir_link <- function(target, link) {
+  if (is_windows()) {
+    win <- function(p) normalizePath(p, winslash = "\\", mustWork = FALSE)
+    out <- suppressWarnings(system2("cmd", c("/c", "mklink", "/J", shQuote(win(link), "cmd"), shQuote(win(target), "cmd")),
+                                    stdout = TRUE, stderr = TRUE))
+    is.null(attr(out, "status")) && dir.exists(link)
+  } else {
+    isTRUE(suppressWarnings(file.symlink(target, link)))
+  }
+}
+
+# Removes a Windows junction without touching its target, which unlink(recursive = TRUE) may not guarantee.
+remove_dir_link <- function(link) {
+  if (is_windows()) {
+    suppressWarnings(system2("cmd", c("/c", "rmdir", shQuote(normalizePath(link, winslash = "\\"), "cmd")),
+                             stdout = TRUE, stderr = TRUE))
+  }
+  # On Unix unlink() removes a link without following it, so nothing is needed.
+  invisible()
+}
+
+# Creates a directory link scheduled for removal before its tempdir is cleaned up.
+local_dir_link <- function(target, link, env = parent.frame()) {
+  ok <- make_dir_link(target, link)
+  if (ok) withr::defer(remove_dir_link(link), envir = env)
+  ok
+}
+
+skip_if_no_dir_links <- function() {
+  base <- withr::local_tempdir()
+  target <- file.path(base, "t")
+  dir.create(target)
+  link <- file.path(base, "l")
+  ok <- make_dir_link(target, link)
+  if (ok) remove_dir_link(link)
+  skip_if_not(ok, paste0("cannot create a ", if (is_windows()) "directory junction (mklink /J)" else "symbolic link",
+                         " on this runner"))
+}
+
+skip_if_no_file_links <- function() {
+  skip_if(is_windows() && !isTRUE(suppressWarnings(file.symlink(tempfile(), tempfile()))),
+          "file symbolic links on Windows need Developer Mode or elevation, unavailable on this runner")
+  base <- withr::local_tempdir()
+  writeLines("x", file.path(base, "f"))
+  skip_if_not(isTRUE(suppressWarnings(file.symlink(file.path(base, "f"), file.path(base, "l")))),
+              "cannot create a file symbolic link on this runner")
+}
+
+# Makes `dir` unwritable and checks that this runner really cannot write to it
+# (root, or a Windows ACL that is not enforced, would invalidate a read-only test).
+# Restores permissions at the end of the calling test. Skips with the reason otherwise.
+local_readonly_tree <- function(dir, env = parent.frame()) {
+  all_paths <- function() c(dir, list.files(dir, recursive = TRUE, all.files = TRUE, include.dirs = TRUE,
+                                            full.names = TRUE, no.. = TRUE))
+  if (is_windows()) {
+    icacls <- function(...) suppressWarnings(system2("icacls", c(...), stdout = TRUE, stderr = TRUE))
+    win <- shQuote(normalizePath(dir, winslash = "\\"), "cmd")
+    icacls(win, "/deny", "*S-1-1-0:(OI)(CI)(W,DC)", "/T", "/C")
+    withr::defer(icacls(win, "/remove:d", "*S-1-1-0", "/T", "/C"), envir = env)
+  } else {
+    Sys.chmod(all_paths(), "555")
+    withr::defer(Sys.chmod(all_paths(), "755"), envir = env)
+  }
+  probe <- file.path(dir, ".write-probe")
+  wrote <- suppressWarnings(tryCatch(file.create(probe), error = function(e) FALSE))
+  if (isTRUE(wrote)) {
+    file.remove(probe)
+    skip(paste0("the install is still writable under this runner identity (",
+                if (is_windows()) Sys.getenv("USERNAME") else paste0("uid ", system2("id", "-u", stdout = TRUE)),
+                "); read-only behaviour cannot be tested here"))
+  }
+  invisible(dir)
 }
 
 # Child processes load the working tree under devtools::test() and the installed

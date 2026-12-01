@@ -45,8 +45,7 @@ test_that("a manifest the writer rejects rolls the save back", {
   expect_equal(leftovers(pkg), character())
 })
 
-test_that("a killed writer is rolled back by the next writer to a coherent previous state", {
-  skip_on_os("windows")
+test_that("a writer that exits abruptly is rolled back by the next writer to a coherent previous state", {
   skip_if_not_installed("callr")
   pkg <- new_pkg()
   save_quiet(df, "psms", package_dir = pkg)
@@ -74,24 +73,106 @@ test_that("a killed writer is rolled back by the next writer to a coherent previ
   expect_equal(names(open_saved(pkg, "psms")), "x")
 })
 
-test_that("concurrent writers are serialized and every save is registered", {
-  skip_on_os("windows")
+sibling_manifest <- function(pkg) {
+  dir.create(file.path(pkg, "inst", "extdata", "cells"), recursive = TRUE)
+  dir.create(file.path(pkg, "inst", "projectData"))
+  dir.create(file.path(pkg, "data"))
+  cells <- "cells"
+  save(cells, file = file.path(pkg, "data", "cells.rda"))
+  writeLines(c(
+    "ManifestVersion: 1", "",
+    "Resource: cells", "Loader: projectData.Seurat::seurat", "Source: extdata/cells", "Objects: cells",
+    "Title: Hand written title", "AdapterPackage: projectData.Seurat"
+  ), file.path(pkg, "inst/projectData/manifest.dcf"))
+}
+
+# Starts an independent R process running `body(pkg)` against the same package
+# source as the test, loading the working tree or the installed adapter.
+start_writer <- function(pkg, body, args = list()) {
+  callr::r_bg(function(pkg, body, args) {
+    src <- Sys.getenv("PDARROW_SRC")
+    if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)
+    do.call(body, c(list(pkg), args))
+  }, list(pkg, body, args), libpath = .libPaths(), env = child_env())
+}
+
+wait_for <- function(path, procs = list(), timeout = 120) {
+  deadline <- Sys.time() + timeout
+  while (!file.exists(path)) {
+    if (Sys.time() > deadline) return(FALSE)
+    if (length(procs) && !any(vapply(procs, function(p) p$is_alive(), NA))) return(file.exists(path))
+    Sys.sleep(0.05)
+  }
+  TRUE
+}
+
+test_that("a writer terminated mid-transaction is rolled back to one coherent previous version", {
   skip_if_not_installed("callr")
   pkg <- new_pkg()
-  procs <- lapply(c("n1", "n2", "n3", "n4"), function(nm) {
-    callr::r_bg(function(pkg, nm) {
-      src <- Sys.getenv("PDARROW_SRC")
-        if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)
+  sibling_manifest(pkg)
+  save_quiet(df, "psms", package_dir = pkg)
+  before <- fingerprint(pkg)
+  for (at in c("after_place", "after_candidate")) {
+    signal <- tempfile("signal-")
+    p <- start_writer(pkg, function(pkg, at, signal) {
+      options(projectData.arrow.fault = list(at = at, mode = "hang", signal = signal))
+      suppressMessages(save_arrow_dataset(data.frame(x = 1:3), "psms", package_dir = pkg, overwrite = TRUE,
+                                          access = "table"))
+    }, list(at, signal))
+    reached <- wait_for(signal, list(p))
+    if (!reached) {
+      p$kill()
+      fail(paste0("the writer never reached '", at, "': ", paste(utils::tail(p$read_all_error(), 5L), collapse = " ")))
+    }
+    expect_true(p$is_alive())
+    # Mid-transaction the package is visibly in flux, with a lock and a staging directory.
+    expect_true(length(leftovers(pkg)) > 0L)
+    p$kill()
+    p$wait(30000)
+    expect_false(p$is_alive())
+
+    msgs <- capture_messages(write_arrow_manifest(pkg))
+    expect_match(msgs, "rolled back an interrupted save", all = FALSE)
+    expect_equal(leftovers(pkg), character())
+    expect_equal(fingerprint(pkg), before)
+    # Payload, placeholder and manifest agree on the previous version.
+    expect_equal(names(open_saved(pkg, "psms")), names(df))
+    expect_true(projectData.arrow:::is_our_placeholder(file.path(pkg, "data", "psms.rda"), "psms"))
+    txt <- manifest_text(pkg)
+    expect_true(all(c("Resource: cells", "Title: Hand written title", "Resource: psms",
+                      "RecordedClass: Dataset") %in% txt))
+  }
+  save_quiet(data.frame(x = 1:3), "psms", package_dir = pkg, overwrite = TRUE)
+  expect_equal(names(open_saved(pkg, "psms")), "x")
+  expect_true("Title: Hand written title" %in% manifest_text(pkg))
+})
+
+test_that("concurrent writers released together are serialized and every save is registered", {
+  skip_if_not_installed("callr")
+  pkg <- new_pkg()
+  sibling_manifest(pkg)
+  go <- tempfile("go-")
+  names_ <- c("n1", "n2", "n3", "n4")
+  procs <- lapply(names_, function(nm) {
+    start_writer(pkg, function(pkg, nm, go) {
+      # Barrier: every writer is up before any starts, so they genuinely contend for the lock.
+      deadline <- Sys.time() + 60
+      while (!file.exists(go) && Sys.time() < deadline) Sys.sleep(0.01)
       suppressMessages(save_arrow_dataset(data.frame(x = 1:3, nm = nm), nm, package_dir = pkg))
       TRUE
-    }, list(pkg, nm), libpath = .libPaths(), env = child_env())
+    }, list(nm, go))
   })
+  Sys.sleep(0.5)
+  file.create(go)
   for (p in procs) p$wait(120000)
+  expect_false(any(vapply(procs, function(p) p$is_alive(), NA)))
   expect_true(all(vapply(procs, function(p) isTRUE(p$get_result()), NA)))
-  txt <- readLines(file.path(pkg, "inst/projectData/manifest.dcf"))
-  expect_equal(sort(sub("^Resource: ", "", grep("^Resource: ", txt, value = TRUE))), c("n1", "n2", "n3", "n4"))
+  txt <- manifest_text(pkg)
+  expect_equal(sort(sub("^Resource: ", "", grep("^Resource: ", txt, value = TRUE))), sort(c("cells", names_)))
+  expect_true("Title: Hand written title" %in% txt)
   expect_equal(leftovers(pkg), character())
-  expect_false(any(is.na(file.size(file.path(pkg, "data", paste0(c("n1", "n2", "n3", "n4"), ".rda"))))))
+  expect_true(all(file.exists(file.path(pkg, "data", paste0(names_, ".rda")))))
+  for (nm in names_) expect_equal(collect_any(open_saved(pkg, nm))$nm, rep(nm, 3L))
 })
 
 test_that("a live lock is respected and a dead owner's lock is broken", {
@@ -102,7 +183,6 @@ test_that("a live lock is respected and a dead owner's lock is broken", {
   writeLines(as.character(Sys.getpid()), file.path(lock, "owner"))
   withr::local_options(projectData.arrow.lock_timeout = 0.3)
   expect_error(save_quiet(df, "psms", package_dir = pkg), class = "projectData.arrow_lock_error")
-  skip_on_os("windows")
   writeLines("999999999", file.path(lock, "owner"))
   expect_no_error(save_quiet(df, "psms", package_dir = pkg))
   expect_false(dir.exists(lock))

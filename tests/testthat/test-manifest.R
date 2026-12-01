@@ -1,7 +1,5 @@
 df <- fixture_df()
 
-manifest_text <- function(pkg) readLines(file.path(pkg, "inst", "projectData", "manifest.dcf"))
-
 test_that("a save writes the resource, a recognized placeholder and one manifest record", {
   pkg <- new_pkg()
   res <- save_quiet(df, "psms", package_dir = pkg, partitioning = "charge")

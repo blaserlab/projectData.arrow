@@ -102,8 +102,8 @@ test_that("stored paths that are not plain relative paths under payload/ are ref
   expect_true(check(dir))
 })
 
-test_that("links that escape the resource are refused, including nested ones and symlinked directories", {
-  skip_if_no_links()
+test_that("a file link that escapes the resource is refused", {
+  skip_if_no_file_links()
   dir <- tamperable()
   outside <- withr::local_tempdir()
   writeLines("secret", file.path(outside, "secret.parquet"))
@@ -111,22 +111,27 @@ test_that("links that escape the resource are refused, including nested ones and
   file.remove(frags[[1L]])
   file.symlink(file.path(outside, "secret.parquet"), frags[[1L]])
   expect_match(check(dir), "symbolic links")
+})
+
+test_that("directory links that escape the resource are refused, nested or at the resource itself", {
+  skip_if_no_dir_links()
+  outside <- withr::local_tempdir()
 
   dir <- tamperable()
   part <- list.files(file.path(dir, "payload"), full.names = TRUE)[[1L]]
   moved <- file.path(outside, "moved")
   file.rename(part, moved)
-  file.symlink(moved, part)
+  expect_true(local_dir_link(moved, part))
   expect_match(check(dir), "symbolic links")
 
   dir <- tamperable()
   link <- file.path(withr::local_tempdir(), "link.pdarrow")
-  file.symlink(dir, link)
+  expect_true(local_dir_link(dir, link))
   expect_match(projectData.arrow:::check_resource(link, "psms"), "symbolic link")
 })
 
-test_that("the resource opens from a path with spaces and from behind a symlinked ancestor", {
-  skip_if_no_links()
+test_that("the resource opens from a path with spaces and from behind a linked ancestor", {
+  skip_if_no_dir_links()
   dir <- tamperable()
   base <- withr::local_tempdir()
   spaced <- file.path(base, "a b", "c d")
@@ -136,7 +141,8 @@ test_that("the resource opens from a path with spaces and from behind a symlinke
   ds <- projectData.arrow:::open_resource(target, "psms", "dataset")
   expect_equal(nrow(collect_any(ds)), nrow(df))
   link <- file.path(base, "alias")
-  file.symlink(file.path(base, "a b"), link)
+  expect_true(local_dir_link(file.path(base, "a b"), link))
+  expect_true(projectData.arrow:::check_resource(file.path(link, "c d", "psms.pdarrow"), "psms"))
   ds2 <- projectData.arrow:::open_resource(file.path(link, "c d", "psms.pdarrow"), "psms", "dataset")
   expect_equal(sort(collect_any(dplyr::filter(ds2, charge == 3L))$id), c(3L, 4L))
 })
@@ -161,13 +167,10 @@ test_that("recorded hashes are verified only on an explicit audit", {
   expect_equal(length(projectData.arrow:::audit_resource(dir)), 1L)
 })
 
-test_that("authoring refuses special inputs", {
-  skip_if_no_links()
+test_that("authoring refuses hidden, empty and mixed-format inputs", {
   src <- withr::local_tempdir()
   arrow::write_parquet(df, file.path(src, "a.parquet"))
-  file.symlink(file.path(src, "a.parquet"), file.path(src, "b.parquet"))
   pkg <- new_pkg()
-  expect_error(save_quiet(src, "x", package_dir = pkg), "symbolic links")
   hidden <- withr::local_tempdir()
   arrow::write_parquet(df, file.path(hidden, "_part.parquet"))
   expect_error(save_quiet(hidden, "x", package_dir = pkg), "must not start with")
@@ -177,9 +180,27 @@ test_that("authoring refuses special inputs", {
   arrow::write_parquet(df, file.path(mixed, "a.parquet"))
   arrow::write_ipc_file(df, file.path(mixed, "b.arrow"))
   expect_error(save_quiet(mixed, "x", package_dir = pkg), "mixes formats")
-  # The input may itself be a symlink; it is resolved and copied as regular files.
+})
+
+test_that("authoring refuses linked inputs and copies a linked single file as a regular file", {
+  skip_if_no_file_links()
+  src <- withr::local_tempdir()
+  arrow::write_parquet(df, file.path(src, "a.parquet"))
+  file.symlink(file.path(src, "a.parquet"), file.path(src, "b.parquet"))
+  pkg <- new_pkg()
+  expect_error(save_quiet(src, "x", package_dir = pkg), "symbolic links")
   single <- file.path(withr::local_tempdir(), "link.parquet")
   file.symlink(file.path(src, "a.parquet"), single)
   expect_no_error(save_quiet(single, "viaLink", package_dir = pkg))
-  expect_false(any(is_symlink <- nzchar(Sys.readlink(list.files(res_dir(pkg, "viaLink"), recursive = TRUE, full.names = TRUE)))))
+  expect_false(any(nzchar(Sys.readlink(list.files(res_dir(pkg, "viaLink"), recursive = TRUE, full.names = TRUE)))))
+})
+
+test_that("authoring refuses a directory link inside an input directory", {
+  skip_if_no_dir_links()
+  src <- withr::local_tempdir()
+  arrow::write_parquet(df, file.path(src, "a.parquet"))
+  other <- withr::local_tempdir()
+  arrow::write_parquet(df, file.path(other, "c.parquet"))
+  expect_true(local_dir_link(other, file.path(src, "sub")))
+  expect_error(save_quiet(src, "x", package_dir = new_pkg()), "symbolic links")
 })

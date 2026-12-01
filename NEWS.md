@@ -16,6 +16,21 @@
 * Opt-in MassIVE-KB demonstration recipe in `inst/recipes/massivekb.R`.
 * Vignette `adapter`.
 
+## Release testing (unreleased changes)
+
+* GitHub Actions workflow `R-CMD-check.yaml`: Ubuntu, Windows and macOS with
+  current Arrow, and Ubuntu pinned to Arrow 14.0.0.2 (version asserted in the
+  job). `tools/run-installed-tests.R` runs the suite against the built and
+  installed tarball and fails on unexpected skips; `tools/ci-diagnostics.R`
+  logs the environment and Arrow capabilities.
+* Windows portability: directory junctions are now detected as links by
+  real-path comparison (`Sys.readlink()` does not report them); a dead writer's
+  lock is now recognized on Windows (it was always treated as alive); the
+  link, read-only, killed-writer and concurrent-writer tests no longer skip on
+  Windows. Read-only tests verify the install is unwritable before relying on it.
+* New tests: a writer terminated mid-transaction from outside, and writers
+  released together by a barrier, both with an unrelated manifest record.
+
 ## Verification
 
 * The full suite (312+ expectations) and `R CMD check --no-manual` pass on

@@ -43,11 +43,24 @@ list_tree <- function(dir) {
   rel <- list.files(dir, recursive = TRUE, all.files = TRUE, no.. = TRUE, include.dirs = TRUE)
   full <- file.path(dir, rel)
   kind <- ifelse(
-    is_symlink(full), "symlink",
+    is_symlink(full) | is_redirected(full, rel, dir), "symlink",
     ifelse(dir.exists(full), "dir", ifelse(file.exists(full), "file", "other"))
   )
   data.frame(path = rel, kind = kind, stringsAsFactors = FALSE)
 }
+
+# TRUE where the real location of `dir`/`rel` is not where its name says. This is
+# how Windows directory junctions are caught, since Sys.readlink() does not
+# report them; on Unix it agrees with is_symlink().
+is_redirected <- function(full, rel, dir, windows = .Platform$OS.type == "windows") {
+  expected <- file.path(real_path(dir), rel)
+  real <- real_path(full)
+  differs <- if (windows) tolower(real) != tolower(expected) else real != expected
+  file.exists(full) & differs
+}
+
+# A symbolic link or, on Windows, a junction, at `path` itself (ancestors may be links).
+is_link <- function(paths) is_symlink(paths) | is_redirected(paths, basename(paths), dirname(paths))
 
 remove_tree <- function(path) {
   if (is_symlink(path)) return(isTRUE(file.remove(path)))
@@ -62,8 +75,20 @@ move_path <- function(from, to) {
 
 process_alive <- function(pid) {
   if (is.na(pid)) return(FALSE)
-  if (.Platform$OS.type == "windows") return(TRUE)
+  if (.Platform$OS.type == "windows") return(windows_process_alive(pid))
   isTRUE(tools::pskill(pid, 0L))
+}
+
+# tools::pskill() terminates on Windows, so ask tasklist instead. If it cannot
+# be run, report the process as alive: a lock is then never broken wrongly.
+windows_process_alive <- function(pid) {
+  out <- tryCatch(
+    suppressWarnings(system2("tasklist", c("/FI", shQuote(paste0("PID eq ", pid), type = "cmd"), "/NH", "/FO", "CSV"),
+                             stdout = TRUE, stderr = FALSE)),
+    error = function(e) NULL
+  )
+  if (is.null(out) || !is.null(attr(out, "status"))) return(TRUE)
+  any(grepl(paste0('^"[^"]*","', pid, '",'), out))
 }
 
 check_package_source <- function(package_dir, call = NULL) {
