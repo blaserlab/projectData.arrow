@@ -33,15 +33,32 @@
 
 ## Verification
 
-* The full suite (312+ expectations) and `R CMD check --no-manual` pass on
-  Linux (R 4.5.2) with Arrow 26.0.1.1. The suite also passes with Arrow
-  14.0.0.2, the declared floor, built from source into a scratch library.
-  Arrow versions between those two were not tested.
+Hosted GitHub Actions run 46716300864 (commit 08138cb,
+https://github.com/blaserlab/projectData.arrow/actions/runs/46716300864). In
+every job the installed-package suite had 0 failures (358 passed, 1 skipped:
+the opt-in full MassIVE-KB build) and `R CMD check --no-manual` on the built
+tarball reported Status OK.
+
+| OS / architecture | R | Arrow |
+|---|---|---|
+| Linux x86_64 (ubuntu-latest) | 4.6.2 | 26.0.1.1 |
+| Linux x86_64 (ubuntu-22.04) | 4.5.3 | 14.0.0.2, the declared floor |
+| macOS arm64 | 4.6.2 | 26.0.1.1 |
+| Windows x64 | 4.6.2 | 26.0.1.1 |
+
+* On Windows the directory-junction, `icacls` read-only and file-symlink tests
+  ran and passed; none was skipped.
+* The same hosted runs found and fixed a path-resolution defect (a missing file
+  behind a linked ancestor, such as macOS `/var`, was reported as outside its
+  resource) in addition to the Windows fixes above.
+* Earlier local runs on Linux (R 4.5.2) passed with Arrow 26.0.1.1 and 14.0.0.2.
 
 ## Not verified
 
-* macOS and Windows were not tested. Directory junctions and Windows path
-  semantics are handled by real-path containment checks but never executed.
+* Arrow 14.0.0.2 does not compile against R 4.6 (it uses C API entry points R
+  4.6 removed), so the declared floor is verified only on R 4.5. It was not
+  tested on macOS or Windows. Arrow versions between 14.0.0.2 and 26.0.1.1 and
+  Intel macOS were not tested.
 * Codecs other than gzip were not exercised; Parquet-internal codecs are not
   feature-checked at authoring.
 * The full MassIVE-KB build has not been run. The peptide and charge column
