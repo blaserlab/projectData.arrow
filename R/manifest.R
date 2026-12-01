@@ -1,0 +1,326 @@
+# Reconciliation of this adapter's records in the shared manifest, and the
+# placeholder objects in data/.
+
+manifest_fields <- c(
+  "ManifestVersion", "Resource", "Loader", "Source", "Objects", "Title", "HelpTopic",
+  "Options", "AdapterPackage", "AdapterExport", "RecordedClass"
+)
+
+placeholder_class <- "projectData_arrow_placeholder"
+changed_statuses <- c("added", "updated", "removed")
+
+manifest_error <- function(..., class = NULL) {
+  abort_pdarrow(..., class = c(class, "projectData.arrow_manifest_error"))
+}
+
+# ---- reading -------------------------------------------------------------
+
+parse_options_field <- function(x, resource, fail) {
+  if (is.na(x)) return(NULL)
+  pairs <- strsplit(trimws(strsplit(x, ";", fixed = TRUE)[[1L]]), "=", fixed = TRUE)
+  ok <- vapply(pairs, function(p) length(p) >= 2L && nzchar(p[[1L]]), NA)
+  if (!all(ok)) fail("resource '", resource, "' has a malformed Options field")
+  stats::setNames(
+    lapply(pairs, function(p) trimws(paste(p[-1L], collapse = "="))),
+    vapply(pairs, function(p) trimws(p[[1L]]), "")
+  )
+}
+
+read_existing_manifest <- function(manifest) {
+  if (!file.exists(manifest)) return(list())
+  fail <- function(...) {
+    manifest_error("The existing manifest cannot be used and was not modified:\n", ..., "\n(", manifest, ")")
+  }
+  m <- tryCatch(read.dcf(manifest), error = function(e) fail("not readable as DCF (", conditionMessage(e), ")"))
+  unknown <- setdiff(colnames(m), manifest_fields)
+  if (length(unknown)) fail("unknown field(s) ", paste0("'", unknown, "'", collapse = ", "))
+  get <- function(i, f) if (f %in% colnames(m)) unname(m[i, f]) else NA_character_
+  if (!nrow(m) || is.na(get(1L, "ManifestVersion"))) fail("the first record must contain ManifestVersion")
+  if (!identical(get(1L, "ManifestVersion"), "1")) {
+    fail("unsupported ManifestVersion '", get(1L, "ManifestVersion"), "' (supported: 1)")
+  }
+  rows <- seq_len(nrow(m))[-1L]
+  ids <- vapply(rows, function(i) get(i, "Resource"), "")
+  if (anyNA(ids)) fail("every resource record needs a Resource field")
+  if (anyDuplicated(ids)) {
+    fail("duplicate Resource ", paste0("'", unique(ids[duplicated(ids)]), "'", collapse = ", "),
+         " declared more than once")
+  }
+  lapply(rows, function(i) {
+    resource <- get(i, "Resource")
+    loader <- get(i, "Loader")
+    if (is.na(loader)) fail("resource '", resource, "' needs a Loader")
+    objects <- if (!is.na(get(i, "Objects"))) trimws(strsplit(get(i, "Objects"), ",", fixed = TRUE)[[1L]])
+    n <- max(1L, length(objects))
+    one <- function(f) rep(get(i, f), n)
+    adapter <- if (!is.na(get(i, "AdapterPackage"))) {
+      list(package = get(i, "AdapterPackage"),
+           export = if (is.na(get(i, "AdapterExport"))) "projectData_loaders" else get(i, "AdapterExport"))
+    }
+    list(
+      resource = resource, loader = loader, source = get(i, "Source"), objects = objects,
+      options = parse_options_field(get(i, "Options"), resource, fail),
+      title = one("Title"), help_topic = one("HelpTopic"), recorded_class = one("RecordedClass"),
+      adapter = adapter, origin = "manifest"
+    )
+  })
+}
+
+# ---- placeholders ----------------------------------------------------------
+
+make_placeholder <- function(name, package) {
+  structure(
+    c(
+      dataset = name,
+      package = package,
+      status = "This object is a placeholder, not the actual Arrow Dataset or Table.",
+      storage = "The real data are stored separately as an Arrow resource in this package.",
+      step_1 = sprintf("Remove this placeholder from the global environment: rm(%s)", name),
+      step_2 = sprintf("Attach the data package: projectData::data_attach(\"%s\")", package),
+      step_3 = sprintf("Use the real dataset: %s", name),
+      alternative = sprintf("Or retrieve it explicitly: projectData::data_get(\"%s\", package = \"%s\")", name, package),
+      requires = "Required packages: projectData, projectData.arrow, arrow",
+      install = "Install if missing: remotes::install_github(\"blaserlab/projectData.arrow\")"
+    ),
+    class = placeholder_class, object_name = name, package = package
+  )
+}
+
+write_placeholder <- function(path, name, package) {
+  env <- new.env(parent = emptyenv())
+  assign(name, make_placeholder(name, package), envir = env)
+  save(list = name, envir = env, file = path, version = 2)
+  invisible(path)
+}
+
+# A placeholder is tiny; refuse to load anything larger when probing a dataset
+# file we did not write.
+is_our_placeholder <- function(path, name) {
+  if (!file.exists(path) || file.size(path) > 65536) return(FALSE)
+  env <- new.env(parent = emptyenv())
+  loaded <- tryCatch(load(path, envir = env), error = function(e) character())
+  identical(loaded, name) && {
+    obj <- get(name, envir = env)
+    is.character(obj) && inherits(obj, placeholder_class) && identical(attr(obj, "object_name"), name)
+  }
+}
+
+# Which file(s) in data/ would define the object `name`?
+data_candidates <- function(root, name) {
+  dir <- file.path(root, "data")
+  if (!dir.exists(dir)) return(character())
+  files <- list.files(dir, all.files = TRUE, no.. = TRUE)
+  stems <- sub("\\.[^.]*$", "", files)
+  files[stems == name]
+}
+
+placeholder_status <- function(root, name) {
+  found <- data_candidates(root, name)
+  if (!length(found)) {
+    return(list(status = "no_placeholder", reason = paste0("no data/", name, ".rda placeholder")))
+  }
+  if (!identical(found, paste0(name, ".rda"))) {
+    return(list(status = "not_placeholder",
+                reason = paste0("data/ holds ", paste(found, collapse = ", "), " for '", name, "', not a single ", name, ".rda")))
+  }
+  if (!is_our_placeholder(file.path(root, "data", found), name)) {
+    return(list(status = "not_placeholder",
+                reason = paste0("data/", found, " is not a placeholder written by this package; it is left alone")))
+  }
+  list(status = "discovered", reason = NA_character_)
+}
+
+# ---- discovery on disk ---------------------------------------------------------
+
+empty_found <- function() {
+  data.frame(resource = character(), status = character(), reason = character(),
+             access = character(), stringsAsFactors = FALSE)
+}
+
+discover_owned_resources <- function(root) {
+  extdata <- file.path(root, "inst", "extdata")
+  if (!dir.exists(extdata)) return(empty_found())
+  dirs <- sort(list.files(extdata, pattern = paste0("\\", resource_suffix, "$")))
+  rows <- lapply(dirs, function(d) {
+    name <- sub(paste0("\\", resource_suffix, "$"), "", d)
+    full <- file.path(extdata, d)
+    if (is_symlink(full) || !dir.exists(full) || !file.exists(file.path(full, metadata_file))) return(NULL)
+    row <- function(status, reason = NA_character_, access = NA_character_) {
+      data.frame(resource = name, status = status, reason = reason, access = access, stringsAsFactors = FALSE)
+    }
+    if (!identical(make.names(name), name)) {
+      return(row("invalid", paste0("'", name, "' is not a syntactically valid R object name")))
+    }
+    r <- read_resource(full)
+    if (!is.null(r$problem)) return(row("invalid", r$problem))
+    verdict <- check_resource(full, name)
+    if (!isTRUE(verdict)) return(row("invalid", verdict))
+    ph <- placeholder_status(root, name)
+    row(ph$status, ph$reason, r$meta$access)
+  })
+  rows <- rows[!vapply(rows, is.null, NA)]
+  if (!length(rows)) return(empty_found())
+  out <- do.call(rbind, rows)
+  rownames(out) <- NULL
+  out
+}
+
+# ---- planning --------------------------------------------------------------------
+
+desired_descriptor <- function(resource, access) {
+  list(
+    resource = resource, loader = loader_ids[[access]], source = paste0("extdata/", resource, resource_suffix),
+    objects = resource, recorded_class = recorded_classes[[access]],
+    adapter = list(package = "projectData.arrow", export = "projectData_loaders")
+  )
+}
+
+update_descriptor <- function(current, desired) {
+  new <- current
+  for (f in c("loader", "source", "objects", "recorded_class", "adapter")) new[[f]] <- desired[[f]]
+  for (f in c("title", "help_topic")) new[[f]] <- new[[f]][1L]
+  new
+}
+
+descriptor_key <- function(d) {
+  d[c("resource", "loader", "source", "objects", "options", "title", "help_topic", "recorded_class", "adapter")]
+}
+
+plan_manifest <- function(existing, found) {
+  descriptors <- existing
+  report <- list()
+  add_report <- function(resource, status, detail = "") {
+    report[[length(report) + 1L]] <<- data.frame(resource = resource, status = status, detail = detail,
+                                                 stringsAsFactors = FALSE)
+  }
+  mine <- function(d) d$loader %in% loader_ids
+  object_owner <- function(object, except = NA_integer_) {
+    for (i in seq_along(descriptors)) {
+      if (!identical(i, except) && object %in% descriptors[[i]]$objects) return(descriptors[[i]]$resource)
+    }
+    NA_character_
+  }
+  stale <- vapply(descriptors, function(d) {
+    if (!mine(d)) return(NA_character_)
+    row <- match(d$resource, found$resource)
+    if (is.na(row)) {
+      paste0("no resource directory inst/extdata/", d$resource, resource_suffix)
+    } else if (identical(found$status[row], "no_placeholder")) {
+      paste0("no placeholder data/", d$resource, ".rda")
+    } else {
+      NA_character_
+    }
+  }, "")
+  for (i in which(!is.na(stale))) add_report(descriptors[[i]]$resource, "removed", stale[[i]])
+  removed_for_placeholder <- vapply(descriptors, function(d) d$resource, "")[grepl("^no placeholder", stale)]
+  descriptors <- descriptors[is.na(stale)]
+  for (i in seq_len(nrow(found))) {
+    r <- found[i, , drop = FALSE]
+    if (!identical(r$status, "discovered")) {
+      if (!r$resource %in% removed_for_placeholder) add_report(r$resource, "skipped", r$reason)
+      next
+    }
+    desired <- desired_descriptor(r$resource, r$access)
+    ids <- vapply(descriptors, function(d) d$resource, "")
+    pos <- match(r$resource, ids)
+    owner <- object_owner(r$resource, except = pos)
+    if (!is.na(owner)) {
+      add_report(r$resource, "conflict", paste0("object '", r$resource, "' is already declared by resource '", owner, "'"))
+    } else if (is.na(pos)) {
+      descriptors[[length(descriptors) + 1L]] <- desired
+      add_report(r$resource, "added")
+    } else if (!mine(descriptors[[pos]])) {
+      add_report(r$resource, "conflict",
+                 paste0("resource is already assigned to loader '", descriptors[[pos]]$loader, "'"))
+    } else {
+      updated <- update_descriptor(descriptors[[pos]], desired)
+      if (identical(descriptor_key(updated), descriptor_key(descriptors[[pos]]))) {
+        add_report(r$resource, "unchanged")
+      } else {
+        descriptors[[pos]] <- updated
+        add_report(r$resource, "updated")
+      }
+    }
+  }
+  report <- if (length(report)) {
+    do.call(rbind, report)
+  } else {
+    data.frame(resource = character(), status = character(), detail = character(), stringsAsFactors = FALSE)
+  }
+  list(descriptors = descriptors, report = report)
+}
+
+plan_changes <- function(plan) any(plan$report$status %in% changed_statuses)
+
+# ---- writing -----------------------------------------------------------------------
+
+with_loaders_registered <- function(expr) {
+  loaders <- projectData_loaders()
+  have <- projectData::data_loaders()$id
+  add <- Filter(function(l) !l$id %in% have, loaders)
+  for (l in add) projectData::data_loader_add(l)
+  on.exit(for (l in add) try(projectData::data_loader_remove(l$id), silent = TRUE), add = TRUE)
+  expr
+}
+
+# Writes `descriptors` to `file` (not necessarily the manifest) with projectData's
+# validated writer, which also reads the text back to confirm it round-trips.
+write_manifest_candidate <- function(descriptors, file, root) {
+  tryCatch(
+    with_loaders_registered(
+      withCallingHandlers(
+        projectData::data_manifest_write(descriptors, file, root = root, overwrite = TRUE),
+        projectData_validation_skipped = function(m) invokeRestart("muffleMessage")
+      )
+    ),
+    error = function(e) {
+      manifest_error(
+        "The resulting manifest is not valid, so the manifest was not modified:\n", conditionMessage(e),
+        "\nThis package only repairs its own entries (loaders ", paste(loader_ids, collapse = ", "),
+        "); fix other entries by hand."
+      )
+    }
+  )
+  invisible(file)
+}
+
+report_manifest_changes <- function(plan, written, warn = TRUE, except = character()) {
+  report <- plan$report
+  shown <- report[!report$resource %in% except, , drop = FALSE]
+  if (written && any(shown$status %in% changed_statuses)) {
+    list_status <- function(status, label) {
+      ids <- shown$resource[shown$status == status]
+      if (length(ids)) paste0("  ", label, ": ", paste(ids, collapse = ", "))
+    }
+    n_other <- sum(!vapply(plan$descriptors, function(d) d$loader %in% loader_ids, NA))
+    message(paste(c(
+      "projectData.arrow: manifest updated",
+      list_status("added", "Added"), list_status("updated", "Updated"), list_status("removed", "Removed stale"),
+      if (!length(plan$descriptors)) "  No resources remain; the manifest file was removed",
+      if (n_other) paste0("  Preserved: ", n_other, " unrelated resource", if (n_other != 1L) "s")
+    ), collapse = "\n"))
+  }
+  if (warn) {
+    removed <- report[report$status == "removed", , drop = FALSE]
+    if (nrow(removed)) {
+      warning(structure(class = c("projectData.arrow_stale", "warning", "condition"), list(
+        message = paste0("Stale manifest records for this adapter were dropped:\n",
+                         paste0("  ", removed$resource, ": ", removed$detail, collapse = "\n")),
+        call = NULL
+      )))
+    }
+    for (status in c("skipped", "conflict")) {
+      rows <- report[report$status == status, , drop = FALSE]
+      if (!nrow(rows)) next
+      text <- if (identical(status, "skipped")) {
+        "Skipped Arrow resources (not registered):\n"
+      } else {
+        "Conflicts with existing manifest entries (left unchanged):\n"
+      }
+      warning(structure(class = c(paste0("projectData.arrow_", status), "warning", "condition"), list(
+        message = paste0(text, paste0("  ", rows$resource, ": ", rows$detail, collapse = "\n")), call = NULL
+      )))
+    }
+  }
+  invisible()
+}

@@ -1,25 +1,47 @@
-
 # projectData.arrow
 
 <!-- badges: start -->
 <!-- badges: end -->
 
-The goal of projectData.arrow is to ...
+An adapter for [projectData](https://github.com/blaserlab/projectData) that serves
+general tabular data from an installed data package as a native Arrow **Dataset**
+(repeatedly scannable, disk-backed) or Arrow **Table** (materialized at first
+access). Proteomics is the demonstration use case, not a restriction.
+
+Stored formats: Parquet, Arrow IPC files (Feather v2), delimited text,
+newline-delimited JSON, and (as Tables) legacy Feather v1 and IPC streams.
 
 ## Installation
 
-You can install the development version of projectData.arrow like so:
-
 ``` r
-# FILL THIS IN! HOW CAN PEOPLE INSTALL YOUR DEV PACKAGE?
+remotes::install_github("blaserlab/projectData.arrow")
 ```
 
-## Example
-
-This is a basic example which shows you how to solve a common problem:
+## Authoring a data package
 
 ``` r
-library(projectData.arrow)
-## basic example code
+# From an existing Hive-partitioned Parquet directory, preserved as is
+projectData.arrow::save_arrow_dataset(
+  "derived/psms", "psms", package_dir = ".", format = "parquet", partitioning = "hive"
+)
+projectData.arrow::write_arrow_manifest(package_dir = ".")
 ```
 
+Saves write `inst/extdata/<name>.pdarrow/`, a small placeholder `data/<name>.rda`
+and a record in `inst/projectData/manifest.dcf` in one transaction. Add
+`Suggests: projectData.arrow` to the data package and `^\.projectData\.arrow-`
+to its `.Rbuildignore`.
+
+## Consuming
+
+``` r
+projectData::data_attach("massivekbData")
+psms |>
+  dplyr::filter(charge == 2L) |>
+  dplyr::count(source_file, sort = TRUE) |>
+  dplyr::collect()
+```
+
+See `vignette("adapter", package = "projectData.arrow")` for the format and
+access matrix, partitioning, parser options, ownership rules and limits, and
+`inst/recipes/massivekb.R` for the opt-in MassIVE-KB demonstration recipe.

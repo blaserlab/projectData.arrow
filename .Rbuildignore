@@ -1,3 +1,9 @@
 ^projectData\.arrow\.Rproj$
 ^\.Rproj\.user$
 ^LICENSE\.md$
+^projectData-arrow-design\.md$
+^AGENTS\.md$
+^library_catalogs$
+^inst/data-raw$
+^\.projectData\.arrow-
+^\.Rhistory$
