@@ -192,7 +192,8 @@ fault_state <- new.env()
 # The option is one spec, or a list of specs, each with: at (one or more labels),
 # mode, nth (first hit that fires) and signal (a file). Modes: "error" (default),
 # "exit" (die at once), "hang" (signal, then sleep for an outside kill), "signal"
-# (signal, continue), "trace" (log label and pid to `signal`, pause `pause`
+# (signal, continue), "interrupt" (signal, then raise an R interrupt condition, for
+# platforms that cannot deliver a real one), "trace" (log label and pid to `signal`, pause `pause`
 # seconds, continue) and "fail", which fault_fails() reports instead.
 fault_specs <- function(label) {
   fault <- getOption("projectData.arrow.fault")
@@ -217,6 +218,10 @@ fault_point <- function(label) {
         Sys.sleep(600)
       },
       signal = file.create(fault$signal),
+      interrupt = {
+        file.create(fault$signal)
+        stop(structure(class = c("interrupt", "condition"), list(message = "Injected interrupt", call = NULL)))
+      },
       trace = {
         cat(label, Sys.getpid(), "\n", file = fault$signal, append = TRUE)
         Sys.sleep(fault$pause %||% 0)

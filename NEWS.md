@@ -51,6 +51,16 @@
   the outer writer's lock (on Unix; the process-wide lock cannot tell the calls
   apart). The refusal is keyed by canonical package root, so a symbolic link to
   the package is the same package.
+* An ordinary R interrupt during a commit or its rollback no longer deletes the
+  staging directory. `save_arrow_dataset()` and `write_arrow_manifest()` used to
+  decide whether to keep the stage only after `commit_transaction()` returned, so
+  an interrupt unwound past that decision and `on.exit()` removed the only backup
+  of files already moved out of place. The stage is now kept from just before the
+  commit until it succeeds or is rolled back completely; if an interrupt or
+  unexpected error escapes, the stage is left for recovery by the next writer and
+  the lock is released. Return values and error classes are unchanged. New
+  regression tests deliver a real interrupt to a child session (an interrupt
+  condition on platforms that cannot).
 
 ## Manifest (user-visible)
 

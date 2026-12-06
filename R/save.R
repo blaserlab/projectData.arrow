@@ -151,6 +151,8 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
 
   lock <- acquire_lock(root)
   stage <- NULL
+  # Until a commit is known to have finished or been undone, the stage may hold
+  # the only copy of what the commit moved; an interrupt must not delete it.
   keep_stage <- FALSE
   on.exit({
     if (!is.null(stage) && !keep_stage) remove_tree(stage)
@@ -193,14 +195,15 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
     save_error("Internal error: the generated placeholder is not recognized; nothing was written.")
   }
 
+  keep_stage <- TRUE
   outcome <- commit_transaction(
     root, stage, manifest, manifest_plan,
     place = list(list(from = staged, to = dest),
                  list(from = staged_placeholder, to = file.path(root, "data", paste0(name, ".rda")))),
     old = c(target$resource, target$placeholders)
   )
+  keep_stage <- !is.null(outcome$error) && !isTRUE(outcome$restored)
   if (!is.null(outcome$error)) {
-    keep_stage <- !isTRUE(outcome$restored)
     save_error(
       "Saving '", name, "' failed while writing to the package: ", conditionMessage(outcome$error), "\n",
       if (outcome$restored) "The previous files were restored." else
@@ -276,6 +279,8 @@ write_arrow_manifest <- function(package_dir = ".", prune_stale = FALSE) {
   manifest <- manifest_path(root)
   lock <- acquire_lock(root)
   stage <- NULL
+  # Until a commit is known to have finished or been undone, the stage may hold
+  # the only copy of what the commit moved; an interrupt must not delete it.
   keep_stage <- FALSE
   on.exit({
     if (!is.null(stage) && !keep_stage) remove_tree(stage)
@@ -290,9 +295,10 @@ write_arrow_manifest <- function(package_dir = ".", prune_stale = FALSE) {
   if (plan_changes(plan)) {
     stage <- tempfile(stage_prefix, tmpdir = root)
     dir.create(stage)
+    keep_stage <- TRUE
     outcome <- commit_transaction(root, stage, manifest, plan)
+    keep_stage <- !is.null(outcome$error) && !isTRUE(outcome$restored)
     if (!is.null(outcome$error)) {
-      keep_stage <- !isTRUE(outcome$restored)
       manifest_error(conditionMessage(outcome$error))
     }
     written <- outcome$written

@@ -679,3 +679,88 @@ test_that("a different package can be written from inside a write, and writes wo
   expect_no_error(save_quiet(df, "fourth", package_dir = pkg))
   expect_no_error(manifest_quiet(other))
 })
+
+# An ordinary R interrupt unwinds the writer, running its on.exit() handlers, and
+# leaves the process alive; killing the process runs nothing. Only the former
+# could delete the stage that holds the backups.
+interrupt_pkg <- function(scenario, env = parent.frame()) {
+  pkg <- new_pkg(env = env)
+  sibling_manifest(pkg)
+  save_quiet(fixture_df(), "psms", package_dir = pkg)
+  if (identical(scenario, "manifest")) {
+    # Leave the resource and placeholder unregistered, so reconciling has work to do.
+    txt <- manifest_text(pkg)
+    writeLines(txt[seq_len(match("Resource: psms", txt) - 2L)], file.path(pkg, "inst/projectData/manifest.dcf"))
+  }
+  pkg
+}
+
+interrupted_child_body <- function(pkg, scenario, signal, status, real) {
+  options(projectData.arrow.fault = list(
+    at = if (identical(scenario, "save")) "after_place" else "before_commit",
+    mode = if (real) "hang" else "interrupt", signal = signal
+  ))
+  outcome <- tryCatch({
+    if (identical(scenario, "save")) {
+      suppressMessages(save_arrow_dataset(data.frame(x = 1:3), "psms", package_dir = pkg, overwrite = TRUE,
+                                          access = "table"))
+    } else {
+      suppressMessages(write_arrow_manifest(pkg))
+    }
+    "completed"
+  }, interrupt = function(e) "interrupted")
+  # Reached only after the writer's on.exit() handlers have run, in a live process.
+  left <- setdiff(list.files(pkg, all.files = TRUE, pattern = "^\\.projectData\\.arrow-"), ".projectData.arrow-lock")
+  saveRDS(list(outcome = outcome, pid = Sys.getpid(), locks_held = length(ls(projectData.arrow:::held_locks)),
+               stage_left = length(left)), status)
+  Sys.sleep(600)
+}
+
+for (scenario in c("save", "manifest")) {
+  test_that(paste0("an interrupt during the commit of the ", scenario, " writer leaves a stage that recovery rolls back"), {
+    skip_if_not_installed("callr")
+    pkg <- interrupt_pkg(scenario)
+    before <- fingerprint(pkg)
+    real <- !is_windows() && !nzchar(Sys.getenv("PDARROW_SIMULATE_INTERRUPT"))
+    signal <- tempfile("signal-")
+    status <- tempfile("status-", fileext = ".rds")
+    p <- start_writer(pkg, interrupted_child_body, list(scenario, signal, status, real))
+    withr::defer(p$kill())
+    if (!wait_for(signal, list(p))) {
+      fail(paste0("the writer never reached the commit: ", paste(utils::tail(p$read_all_error(), 5L), collapse = " ")))
+    }
+    # A simulated interrupt fires at once, so there is no paused state to observe.
+    if (real) {
+      expect_true(p$is_alive())
+      expect_false(identical(fingerprint(pkg), before))
+      expect_error(projectData.arrow:::acquire_lock(pkg, timeout = 0.3), class = "projectData.arrow_lock_error")
+      p$interrupt()
+    }
+    expect_true(wait_for(status, list(p)))
+    got <- readRDS(status)
+    # The condition was caught outside the writer, so its on.exit() ran and the process lived on.
+    expect_equal(got$outcome, "interrupted")
+    expect_equal(got$pid, p$get_pid())
+    expect_true(p$is_alive())
+    expect_equal(got$locks_held, 0L)
+    expect_gt(got$stage_left, 0L)
+    expect_gt(length(leftovers(pkg)), 0L)
+
+    # Another writer takes the lock the interrupted one released, and recovers.
+    lock <- projectData.arrow:::acquire_lock(pkg, timeout = 5)
+    msgs <- tryCatch(capture_messages(projectData.arrow:::recover_interrupted(pkg)),
+                     finally = projectData.arrow:::release_lock(lock))
+    expect_match(msgs, "rolled back an interrupted save", all = FALSE)
+    expect_equal(fingerprint(pkg), before)
+    expect_equal(leftovers(pkg), character())
+    expect_same_rows(open_saved(pkg, "psms"), fixture_df(), by = "id")
+    expect_true(projectData.arrow:::is_our_placeholder(file.path(pkg, "data", "psms.rda"), "psms"))
+    expect_true("Title: Hand written title" %in% manifest_text(pkg))
+
+    p$kill()
+    save_quiet(data.frame(x = 1:3), "psms", package_dir = pkg, overwrite = TRUE)
+    expect_equal(names(open_saved(pkg, "psms")), "x")
+    manifest_quiet(pkg)
+    expect_true("Resource: psms" %in% manifest_text(pkg))
+  })
+}
