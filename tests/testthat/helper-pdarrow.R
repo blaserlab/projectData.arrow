@@ -97,8 +97,9 @@ check_child_adapter <- function(expected, require_loaded = TRUE) {
     return(invisible(NULL))
   }
   got <- normalizePath(getNamespaceInfo(asNamespace("projectData.arrow"), "path"), winslash = "/", mustWork = FALSE)
-  if (!identical(got, normalizePath(expected, winslash = "/", mustWork = FALSE))) {
-    stop("the child loaded projectData.arrow from '", got, "' but '", expected, "' was expected", call. = FALSE)
+  want <- normalizePath(expected, winslash = "/", mustWork = FALSE)
+  if (!identical(got, want)) {
+    stop("the child loaded projectData.arrow from '", got, "' but '", want, "' was expected", call. = FALSE)
   }
   invisible(got)
 }
