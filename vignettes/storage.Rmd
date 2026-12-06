@@ -71,12 +71,12 @@ preserved. Text, newline-delimited JSON, IPC files, Feather v1 and IPC streams
 are copied from their paths:
 
 ```{r save-files, message = FALSE}
-psms <- data.frame(
+psms_df <- data.frame(
   charge = c(2L, 2L, 3L, 3L, 4L),
   source_file = c("a.mzML", "a.mzML", "b.mzML", "c.mzML", "c.mzML"),
   peptide = c("AK", "BK", "CK", "DK", NA)
 )
-save_arrow_dataset(psms, "psms", package_dir = src, partitioning = "charge")
+save_arrow_dataset(psms_df, "psms", package_dir = src, partitioning = "charge")
 
 stream <- file.path(work, "events.arrows")
 arrow::write_ipc_stream(data.frame(id = 1:4, kind = c("x", "y", "x", "z")), stream)

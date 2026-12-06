@@ -52,14 +52,20 @@ use, and omit `lib.loc` below.
 
 ```{r fixtures, message = FALSE}
 library(projectData)
-source(system.file("examples", "demo-package.R", package = "projectData.arrow"))
+
+# Helpers go into their own environment, not the session being demonstrated.
+fixture <- new.env()
+sys.source(
+  system.file("examples", "demo-package.R", package = "projectData.arrow"),
+  envir = fixture
+)
 
 work <- file.path(tempdir(), "using-demo")
 dir.create(work)
 lib <- file.path(work, "library")
 dir.create(lib)
-invisible(suppressMessages(demo_data_package(work, lib, name = "demoArrowData")))
-invisible(suppressMessages(demo_data_package(work, lib, name = "otherArrowData")))
+invisible(suppressMessages(fixture$demo_data_package(work, lib, name = "demoArrowData")))
+invisible(suppressMessages(fixture$demo_data_package(work, lib, name = "otherArrowData")))
 ```
 
 ## Attach, and what is registered
@@ -68,6 +74,16 @@ invisible(suppressMessages(demo_data_package(work, lib, name = "otherArrowData")
 data_config(messages = FALSE)
 data_attach("demoArrowData", lib.loc = lib)
 as.data.frame(data_catalog())[, c("resource", "origin", "state", "storage", "loader_status")]
+```
+
+```{r attach-check}
+stopifnot(
+  !exists("psms", envir = globalenv(), inherits = FALSE),
+  identical(
+    as.data.frame(data_catalog())$state[as.data.frame(data_catalog())$resource == "psms"],
+    "unopened"
+  )
+)
 ```
 
 projectData reads the package's manifest and records each resource. The
@@ -88,6 +104,16 @@ class(psms)[[1L]]
 as.data.frame(data_catalog())[, c("resource", "state", "storage", "loader_status")]
 ```
 
+```{r first-access-check}
+psms_row <- subset(as.data.frame(data_catalog()), resource == "psms")
+stopifnot(
+  inherits(psms, "Dataset"),
+  !inherits(psms, "Table"),
+  identical(psms_row$state, "ready"),
+  identical(psms_row$storage, "disk-backed")
+)
+```
+
 Now `psms` is `ready`, `storage` is `disk-backed` and the loader is
 `registered`. The retrieval is done by **projectData.arrow**: it checks the
 installed resource against its recorded metadata (file names and sizes, not
@@ -97,6 +123,10 @@ access returns the very same object, and you can scan it as often as you like:
 
 ```{r cached}
 identical(psms, data_get("psms", collection = "demoArrowData"))
+```
+
+```{r cached-check}
+stopifnot(identical(psms, data_get("psms", collection = "demoArrowData")))
 ```
 
 To open objects without attaching, or in scripts and functions, prefer
@@ -121,12 +151,27 @@ q <- psms |>
 class(q)[[1L]]
 ```
 
-`collect()` executes the query and returns the result to R as an ordinary
-tibble, which is the point at which memory is used, and the only size that
-matters is the size of the result:
+`collect()` executes the query and brings the result into R as an ordinary
+tibble. The tibble's size is what R must hold afterwards, but it is not the
+only memory involved: while the query runs, Arrow may also use working memory
+for grouping, joining or sorting:
 
 ```{r collect}
 dplyr::collect(q)
+```
+
+```{r collect-check}
+counts <- dplyr::collect(q)
+stopifnot(
+  inherits(q, "arrow_dplyr_query"),
+  !is.data.frame(q),
+  is.data.frame(counts),
+  identical(
+    as.list(setNames(counts$n, counts$source_file))[c("b.mzML", "c.mzML")],
+    list(b.mzML = 1L, c.mzML = 2L)
+  ),
+  nrow(counts) == 2L
+)
 ```
 
 Grouped summaries work the same way. Here are the exact counts per charge state:
@@ -150,8 +195,9 @@ psms |>
 ```
 
 This adapter never collects to a `data.frame` on your behalf, and never turns a
-Dataset into a Table silently. "Disk-backed" does not mean memory-free: joins,
-sorts and the final result of a query are still bounded by memory.
+Dataset into a Table silently. "Disk-backed" does not mean memory-free: the result
+of a query must fit in R, and grouping, joining and sorting can use Arrow's
+working memory while the query runs.
 
 ## Resources that return a Table
 
@@ -210,9 +256,11 @@ that. Several data packages can be used at once, and two of them may define the
 same name. This is handled by projectData, not by the adapter, and it never
 picks a winner by attachment order:
 
-```{r conflict, error = TRUE}
+```{r conflict}
 data_attach("otherArrowData", lib.loc = lib, id = "other")
-psms
+conflict <- tryCatch(psms, projectData_ambiguous = identity)
+stopifnot(inherits(conflict, "projectData_ambiguous"))
+cat(conditionMessage(conflict), "\n")
 ```
 
 Resolve it in any of the ways described in the "Conflicts" section of
@@ -222,6 +270,7 @@ is to say which collection you mean:
 ```{r qualified}
 other <- data_get("psms", collection = "other")
 class(other)[[1L]]
+stopifnot(inherits(other, "Dataset"), !identical(other, data_get("psms", collection = "demoArrowData")))
 ```
 
 (Use `data_prefer()` or `data_primary()` to decide once for a whole session.)

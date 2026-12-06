@@ -78,7 +78,7 @@ or the path of a file or directory that already holds it (see
 `vignette("storage")`).
 
 ```{r psms}
-psms <- data.frame(
+psms_df <- data.frame(
   charge = c(2L, 2L, 3L, 3L, 4L),
   source_file = c("a.mzML", "a.mzML", "b.mzML", "c.mzML", "c.mzML"),
   peptide = c("AK", "BK", "CK", "DK", NA)
@@ -121,7 +121,7 @@ distribute the package from a repository that does not carry
 as Parquet, partitioned by `charge`, and returned to analysts as a Dataset:
 
 ```{r save}
-res <- save_arrow_dataset(psms, "psms", package_dir = pkg, partitioning = "charge")
+res <- save_arrow_dataset(psms_df, "psms", package_dir = pkg, partitioning = "charge")
 ```
 
 `name` must be a syntactically valid R name; it becomes the saved directory, the
@@ -134,7 +134,7 @@ invisibly, a list describing what happened:
 str(res[c("name", "format", "access", "manifest_status", "replaced")])
 ```
 
-The call does not modify `psms` and does not edit `R/data.R`. It validates
+The call does not modify `psms_df` and does not edit `R/data.R`. It validates
 everything first (the name, the input, existing files and the manifest), builds
 the files in a hidden staging directory inside the package, checks them with the
 loader's own validation, and only then moves them into place. If anything fails
@@ -308,7 +308,7 @@ The class is `FileSystemDataset`, an Arrow Dataset, and the grouped counts
 agree with the data frame saved in step 1:
 
 ```{r verify}
-identical(fresh$counts$n, as.integer(table(psms$charge)))
+identical(fresh$counts$n, as.integer(table(psms_df$charge)))
 ```
 
 What a retrieval does, how to query the Dataset, and what to do when something
@@ -323,7 +323,7 @@ record owned by another loader, a duplicate object name or a malformed manifest
 aborts the save before anything is written; see `vignette("storage")`.
 
 ```{r overwrite, error = TRUE}
-save_arrow_dataset(psms, "psms", package_dir = pkg)
+save_arrow_dataset(psms_df, "psms", package_dir = pkg)
 ```
 
 ```{r cleanup, include = FALSE}
