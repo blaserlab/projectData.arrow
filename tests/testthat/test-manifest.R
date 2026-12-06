@@ -297,3 +297,51 @@ test_that("projectData_loaders declares both loaders with the contracted storage
   expect_equal(vapply(l, function(x) x$needs_work_dir, NA), c(FALSE, FALSE))
   expect_true(all(vapply(l, function(x) is.function(x$discover) && is.function(x$validate), NA)))
 })
+
+# ---- a damaged resource is not a missing one ------------------------------------
+
+manifest_bytes <- function(pkg) readBin(file.path(pkg, "inst/projectData/manifest.dcf"), "raw", 1e5)
+
+# Saves `names`, titles the record of "kept", then removes only kept's metadata marker.
+damaged_pkg <- function(names = "kept", env = parent.frame()) {
+  pkg <- new_pkg(env = env)
+  for (n in names) save_quiet(df, n, package_dir = pkg)
+  path <- file.path(pkg, "inst/projectData/manifest.dcf")
+  txt <- readLines(path)
+  at <- match("Source: extdata/kept.pdarrow", txt)
+  writeLines(append(txt, "Title: Hand written title", after = at), path)
+  file.remove(file.path(res_dir(pkg, "kept"), "pdarrow.dcf"))
+  pkg
+}
+
+expect_damaged_intact <- function(pkg) {
+  expect_true("Title: Hand written title" %in% manifest_text(pkg))
+  expect_true(dir.exists(file.path(res_dir(pkg, "kept"), "payload")))
+  expect_true(file.exists(file.path(pkg, "data", "kept.rda")))
+}
+
+test_that("a resource missing only its marker keeps its record under defaults and prune_stale", {
+  pkg <- damaged_pkg()
+  before <- manifest_bytes(pkg)
+  for (prune in c(FALSE, TRUE)) {
+    w <- expect_warning(res <- manifest_quiet(pkg, prune_stale = prune), class = "projectData.arrow_skipped")
+    expect_match(conditionMessage(w), "kept: it has no pdarrow.dcf marker", fixed = TRUE)
+    expect_equal(res$status, "skipped")
+    expect_false(attr(res, "written"))
+    expect_identical(manifest_bytes(pkg), before)
+    expect_damaged_intact(pkg)
+  }
+})
+
+test_that("pruning removes a genuinely missing resource but keeps the damaged one's record", {
+  pkg <- damaged_pkg(c("kept", "gone"))
+  unlink(res_dir(pkg, "gone"), recursive = TRUE)
+  expect_error(suppressWarnings(manifest_quiet(pkg)), class = "projectData.arrow_stale_manifest")
+  expect_warning(res <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+  expect_equal(res$status[res$resource == "gone"], "removed")
+  expect_equal(res$status[res$resource == "kept"], "skipped")
+  txt <- manifest_text(pkg)
+  expect_false("Resource: gone" %in% txt)
+  expect_true("Resource: kept" %in% txt)
+  expect_damaged_intact(pkg)
+})

@@ -180,7 +180,7 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
     data.frame(resource = name, status = "discovered", reason = NA_character_, access = plan$access,
                stringsAsFactors = FALSE)
   )
-  manifest_plan <- plan_manifest(existing, found)
+  manifest_plan <- plan_manifest(existing, found, root)
   refuse_stale(manifest_plan, root)
   own <- manifest_plan$report[manifest_plan$report$resource == name & manifest_plan$report$status == "conflict", ]
   if (nrow(own)) {
@@ -295,7 +295,7 @@ write_arrow_manifest <- function(package_dir = ".", prune_stale = FALSE) {
   recover_interrupted(root)
 
   existing <- read_existing_manifest(manifest)
-  plan <- plan_manifest(existing, discover_owned_resources(root), prune_stale = prune_stale)
+  plan <- plan_manifest(existing, discover_owned_resources(root), root, prune_stale = prune_stale)
   if (!prune_stale) refuse_stale(plan, root)
   written <- FALSE
   if (plan_changes(plan)) {

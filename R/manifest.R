@@ -165,6 +165,20 @@ discover_owned_resources <- function(root) {
   out
 }
 
+# Discovery omits directories without a marker, so an absent row does not mean the
+# directory is gone. For a record's canonical location, report why an existing
+# entry is unusable, or NULL when nothing is there. Never registers anything.
+canonical_location_problem <- function(root, resource) {
+  extdata <- file.path(root, "inst", "extdata")
+  full <- file.path(extdata, paste0(resource, resource_suffix))
+  if (!identical(make.names(resource), resource)) return(NULL)
+  if (is_symlink(full)) return("the resource directory is a symbolic link")
+  if (!file.exists(full)) return(NULL)
+  if (!is_inside(full, extdata)) return("the resource directory resolves outside inst/extdata")
+  if (!dir.exists(full)) return("the expected resource directory is a file")
+  read_resource(full)$problem
+}
+
 # ---- planning --------------------------------------------------------------------
 
 desired_descriptor <- function(resource, access) {
@@ -188,7 +202,7 @@ descriptor_key <- function(d) {
 
 # `prune_stale = FALSE` keeps stale records of this adapter and lists them in
 # `$stale`, for the caller to refuse; `TRUE` drops them and reports "removed".
-plan_manifest <- function(existing, found, prune_stale = FALSE) {
+plan_manifest <- function(existing, found, root, prune_stale = FALSE) {
   descriptors <- existing
   report <- list()
   add_report <- function(resource, status, detail = "") {
@@ -203,11 +217,18 @@ plan_manifest <- function(existing, found, prune_stale = FALSE) {
     NA_character_
   }
   # Eligible for pruning: a record of this adapter that points at its own canonical
-  # resource directory, where the directory or the placeholder is gone.
+  # resource directory, where the directory or the placeholder is gone. A directory
+  # that exists but is unmarked or invalid is damaged, not stale, and is kept.
+  damaged <- character()
   stale <- vapply(descriptors, function(d) {
     if (!mine(d) || !identical(d$source, paste0("extdata/", d$resource, resource_suffix))) return(NA_character_)
     row <- match(d$resource, found$resource)
     if (is.na(row)) {
+      problem <- canonical_location_problem(root, d$resource)
+      if (!is.null(problem)) {
+        damaged[[d$resource]] <<- problem
+        return(NA_character_)
+      }
       paste0("no resource directory inst/extdata/", d$resource, resource_suffix)
     } else if (identical(found$status[row], "no_placeholder")) {
       paste0("no placeholder data/", d$resource, ".rda")
@@ -229,6 +250,7 @@ plan_manifest <- function(existing, found, prune_stale = FALSE) {
     removed_for_placeholder <- ids[no_placeholder]
     descriptors <- descriptors[is.na(stale)]
   }
+  for (id in names(damaged)) add_report(id, "skipped", damaged[[id]])
   for (i in seq_len(nrow(found))) {
     r <- found[i, , drop = FALSE]
     if (!identical(r$status, "discovered")) {
@@ -262,7 +284,7 @@ plan_manifest <- function(existing, found, prune_stale = FALSE) {
   } else {
     data.frame(resource = character(), status = character(), detail = character(), stringsAsFactors = FALSE)
   }
-  list(descriptors = descriptors, report = report, stale = stale_table)
+  list(descriptors = descriptors, report = report, stale = stale_table, damaged = names(damaged))
 }
 
 # Stale records are never dropped implicitly. Refuses, before anything is written,
@@ -285,24 +307,42 @@ plan_changes <- function(plan) any(plan$report$status %in% changed_statuses)
 
 # ---- writing -----------------------------------------------------------------------
 
-with_loaders_registered <- function(expr) {
+# `tolerate` names damaged resources whose records are kept: their validation is
+# waived for this write only, since the record is preserved as found.
+with_loaders_registered <- function(expr, tolerate = character()) {
   loaders <- projectData_loaders()
   have <- projectData::data_loaders()$id
-  add <- Filter(function(l) !l$id %in% have, loaders)
-  for (l in add) projectData::data_loader_add(l)
-  on.exit(for (l in add) try(projectData::data_loader_remove(l$id), silent = TRUE), add = TRUE)
+  loaders <- lapply(loaders, function(l) {
+    if (!length(tolerate)) return(l)
+    check <- l$validate
+    l$validate <- function(descriptor, root, context) {
+      if (descriptor$resource %in% tolerate) TRUE else check(descriptor, root, context)
+    }
+    l
+  })
+  for (l in loaders) projectData::data_loader_add(l, replace = l$id %in% have)
+  on.exit({
+    for (l in loaders) {
+      if (l$id %in% have) {
+        try(projectData::data_loader_add(projectData_loaders()[[match(l$id, loader_ids)]], replace = TRUE), silent = TRUE)
+      } else {
+        try(projectData::data_loader_remove(l$id), silent = TRUE)
+      }
+    }
+  }, add = TRUE)
   expr
 }
 
 # Writes `descriptors` to `file` (not necessarily the manifest) with projectData's
 # validated writer, which also reads the text back to confirm it round-trips.
-write_manifest_candidate <- function(descriptors, file, root) {
+write_manifest_candidate <- function(descriptors, file, root, tolerate = character()) {
   tryCatch(
     with_loaders_registered(
       withCallingHandlers(
         projectData::data_manifest_write(descriptors, file, root = root, overwrite = TRUE),
         projectData_validation_skipped = function(m) invokeRestart("muffleMessage")
-      )
+      ),
+      tolerate = tolerate
     ),
     error = function(e) {
       manifest_error(
