@@ -1,3 +1,13 @@
+# projectData.arrow 0.0.0.9004
+
+## Bug fixes
+
+* Authoring now probes the staged Dataset with a serial (single-threaded) scan.
+  With threads, Arrow's CSV readahead on Windows could decode, and fail on,
+  a value far beyond the first parser block, so a late conversion error was
+  raised at `save` instead of at the first query that scans it. Behaviour now
+  matches the documented first-block validation on every platform.
+
 # projectData.arrow 0.0.0.9002
 
 ## Manifest reconciliation

@@ -391,6 +391,10 @@ verify_resource <- function(dest, name, mode, expected_schema) {
   }
   opened <- open_resource(dest, name, mode)
   if (identical(mode, "dataset")) {
+    # Serial scan: with threads, Arrow's CSV readahead can decode (and fail on)
+    # blocks far past the first one, making authoring-time validation platform-dependent.
+    old <- options(arrow.use_threads = FALSE)
+    on.exit(options(old), add = TRUE)
     probe <- tryCatch(arrow::as_arrow_table(utils::head(opened, 1L)),
                       error = function(e) save_error("The staged Dataset cannot be scanned: ", conditionMessage(e)))
     if (!identical(names(probe), names(stored))) {
