@@ -61,6 +61,20 @@
   the lock is released. Return values and error classes are unchanged. New
   regression tests deliver a real interrupt to a child session (an interrupt
   condition on platforms that cannot).
+* `save_arrow_dataset()` and `write_arrow_manifest()` now verify, before the
+  first change to a final package path, that every destination stays inside the
+  package source root: the resource under `inst/extdata/`, the placeholder under
+  `data/`, the manifest under `inst/projectData/`, and any existing path that
+  will be moved aside, replaced or removed (including pruning the last manifest
+  record). The rules are those recovery applies to a journal entry, so a writer
+  never commits to a destination its own journal would later refuse to recover.
+  Every existing component of each path is checked, so a missing final name
+  below a symbolic link or Windows junction, and a dangling link, are refused
+  too. The call stops with class `projectData.arrow_unsafe_destination`, names
+  the offending package-relative path, and changes nothing. Before, such a save
+  could write through a linked `data/`, `inst/`, `inst/extdata/` or
+  `inst/projectData/` into a directory outside the package. Passing
+  `package_dir` through a link to the package root is still supported.
 
 ## Manifest (user-visible)
 

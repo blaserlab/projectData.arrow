@@ -287,6 +287,48 @@ is_confined <- function(base, rel, windows = .Platform$OS.type == "windows") {
   same && !is_link(full) && is_inside(full, base)
 }
 
+# Why a writer must not commit to package-relative `rel`, or NULL. This applies the
+# rules recovery applies to a journal entry (a plain, allowed relative path, with no
+# link or junction on it and nothing resolving outside the package), so a writer
+# never commits to a destination its own journal would later refuse to recover. Each
+# existing component is checked, so a missing final name below a linked ancestor and
+# a dangling link anywhere on the path are both found. `root` is canonical, which
+# makes a package reached through a link to its root acceptable.
+destination_problem <- function(root, rel) {
+  if (!is_plain_relative(rel) || !allowed_destination(rel)) return("is not a location this package writes to")
+  parts <- strsplit(rel, "/", fixed = TRUE)[[1L]]
+  for (i in seq_along(parts)) {
+    part <- paste(parts[seq_len(i)], collapse = "/")
+    full <- file.path(root, part)
+    if (is_symlink(full) && !file.exists(full)) {
+      return(paste0("is reached through '", part, "', a dangling link"))
+    }
+    if (is_link(full)) {
+      return(paste0("is reached through '", part, "', a symbolic link or junction"))
+    }
+    if (!file.exists(full)) break
+    if (i < length(parts) && !dir.exists(full)) return(paste0("is below '", part, "', which is not a directory"))
+  }
+  if (!is_confined(root, rel)) return("resolves outside the package")
+  NULL
+}
+
+# Refuses, before anything is written, if any destination of a transaction fails
+# destination_problem(). `rels` are package-relative paths that will be created,
+# moved aside, replaced or removed.
+check_write_destinations <- function(root, rels) {
+  for (rel in unique(rels)) {
+    problem <- destination_problem(root, rel)
+    if (!is.null(problem)) {
+      abort_pdarrow(
+        "Refusing to write '", rel, "' in '", root, "': it ", problem, ", so it would not stay inside the ",
+        "package source. Nothing was written.", class = "projectData.arrow_unsafe_destination"
+      )
+    }
+  }
+  invisible()
+}
+
 # Returns list(state = "absent") when there is no journal, list(problem = ) when it
 # must not be applied, or list(version, ops, committed). Nothing is modified.
 read_journal <- function(root, stage) {

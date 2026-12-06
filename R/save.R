@@ -160,6 +160,10 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
   }, add = TRUE)
   recover_interrupted(root)
 
+  # Before anything is read through, moved or written: every final destination.
+  check_write_destinations(root, c(
+    paste0("inst/extdata/", resource_dir_name(name)), paste0("data/", name, ".rda"), manifest_rel
+  ))
   manifest <- manifest_path(root)
   existing <- read_existing_manifest(manifest)
   dest <- file.path(root, "inst", "extdata", resource_dir_name(name))
@@ -167,6 +171,8 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
     save_error("The input lies inside the resource being written ('", dest, "'); copy it elsewhere first.")
   }
   target <- check_save_targets(root, name, overwrite, existing)
+  check_write_destinations(root, vapply(c(target$resource, target$placeholders), rel_path, "", base = root,
+                                        USE.NAMES = FALSE))
 
   found <- discover_owned_resources(root)
   found <- rbind(
@@ -293,6 +299,7 @@ write_arrow_manifest <- function(package_dir = ".", prune_stale = FALSE) {
   if (!prune_stale) refuse_stale(plan, root)
   written <- FALSE
   if (plan_changes(plan)) {
+    check_write_destinations(root, manifest_rel)
     stage <- tempfile(stage_prefix, tmpdir = root)
     dir.create(stage)
     keep_stage <- TRUE
