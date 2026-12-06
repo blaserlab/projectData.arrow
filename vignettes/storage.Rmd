@@ -1,0 +1,188 @@
+---
+title: "How Arrow data is stored and returned"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{How Arrow data is stored and returned}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+have_stack <- all(vapply(
+  c("projectData", "arrow", "dplyr"),
+  requireNamespace, logical(1), quietly = TRUE
+))
+knitr::opts_chunk$set(eval = have_stack)
+```
+
+This vignette is the reference behind `vignette("authoring-arrow-data",
+package = "projectData.arrow")` and `vignette("using-arrow-data", package =
+"projectData.arrow")`: which formats can be stored, what a stored resource
+contains, which rules protect an author's package, and what is not supported.
+
+## Dataset or Table
+
+A Dataset is cached and can be scanned repeatedly; a one-shot reader would break
+that expectation, so this adapter never caches a stream cursor, never collects
+to a `data.frame` on your behalf, and never turns a Dataset into a Table
+silently. The author decides once, when saving; the choice is recorded in the
+resource and honored on every later retrieval.
+
+| Returned object | Storage declared | Opened | Memory |
+|---|---|---|---|
+| `arrow::Dataset` | `disk-backed` | At first retrieval, without reading data | Bounded by what a query collects |
+| `arrow::Table` | `memory` | At first retrieval, reading the whole file | The whole table, while cached |
+
+"Disk-backed" does not mean memory-free: joins, sorts and the final result of a
+query are still bounded by memory.
+
+## Formats
+
+| Stored format | `format` | Result | Scan behavior |
+|---|---|---|---|
+| Parquet file or directory | `"parquet"` | Dataset | column projection, partition pruning, row-group statistics |
+| IPC file (Feather v2) | `"ipc"` or `"feather"` | Dataset | columnar batches; partition pruning; no statistics guarantee |
+| CSV, TSV, delimited text | `"csv"`, `"tsv"`, `"delimited"` | Dataset | batch scan; selected files are still parsed |
+| Newline-delimited JSON | `"ndjson"` | Dataset | batch scan; selected files are still parsed |
+| Feather v1 | `"feather1"` | Table (single file) | legacy input only |
+| IPC stream | `"ipc_stream"` | Table (single file) | sequential batches, materialized once |
+
+Formats are verified, not trusted. Feather v1 versus v2 and IPC file versus
+stream are told apart by file contents; asking for a Dataset of an IPC stream
+fails before anything is written. `access = "table"` materializes any supported
+resource as a Table at first retrieval.
+
+Each of the formats below is saved into a small throwaway package source
+directory:
+
+```{r demo-source}
+library(projectData.arrow)
+source(system.file("examples", "demo-package.R", package = "projectData.arrow"))
+work <- file.path(tempdir(), "storage-vignette")
+dir.create(work)
+src <- demo_source_package(work, "formatsData")
+```
+
+A data frame (or Arrow Table, RecordBatch or Dataset) is written as a new
+Parquet resource, or as an IPC file with `format = "ipc"`. An existing
+Hive-partitioned Parquet directory is packaged as it is, with its layout
+preserved. Text, newline-delimited JSON, IPC files, Feather v1 and IPC streams
+are copied from their paths:
+
+```{r save-files, message = FALSE}
+psms <- data.frame(
+  charge = c(2L, 2L, 3L, 3L, 4L),
+  source_file = c("a.mzML", "a.mzML", "b.mzML", "c.mzML", "c.mzML"),
+  peptide = c("AK", "BK", "CK", "DK", NA)
+)
+save_arrow_dataset(psms, "psms", package_dir = src, partitioning = "charge")
+
+stream <- file.path(work, "events.arrows")
+arrow::write_ipc_stream(data.frame(id = 1:4, kind = c("x", "y", "x", "z")), stream)
+save_arrow_dataset(stream, "events", package_dir = src, format = "ipc_stream")
+
+tsv <- file.path(work, "genes.tsv")
+writeLines(c("gene\tcount", "TP53\t12", "BRCA1\t7", "MYC\t"), tsv)
+save_arrow_dataset(
+  tsv, "genes", package_dir = src,
+  schema = arrow::schema(gene = arrow::utf8(), count = arrow::int32()),
+  parse_options = list(delimiter = "\t")
+)
+```
+
+### Parser options and schemas
+
+Text formats need parser settings (`delimiter`, `quote`, `header`, `skip_rows`)
+and a schema, which are stored and reused unchanged on every retrieval.
+Newline-delimited JSON, Parquet and IPC have no parser options, and unknown
+settings are an error. Empty strings and `"NA"` read as null. Compressed text
+(`.gz`, `.bz2`, `.zst`, `.lz4`) is accepted when the Arrow build provides the
+codec, and a missing codec fails with the resource, format and remedy. Empty
+tables keep their typed schema. Schemas are stored as Arrow IPC schema bytes, so
+nested types, 64-bit integers, dictionaries, time zones and nullability
+round-trip.
+
+Declare `schema` for delimited text. Otherwise it is inferred from the start of
+each file at authoring time, checked across files and then stored; that is a
+guess for large or sparse columns, so declare `string` for columns you cannot
+vouch for. With `header = TRUE`, the header row of every file is checked at
+authoring and must list the declared schema's file columns in order. A mismatch
+in any file aborts the save before anything is written. Values, however, are
+checked only near the start of each file (the first parser block): a value that
+does not convert to its declared type later in a file is found by the first
+query that scans it, as an Arrow conversion error, not at authoring or
+retrieval.
+
+### Partitioning
+
+Partition keys that live in directory names are absent from the physical files.
+Declare them with `partitioning = "hive"`, a named type vector
+(`c(charge = "int32")`) or an ordered field list for directory partitioning. For
+an object, `partitioning` instead names the columns to partition the new output
+by, as above (`partitioning = "charge"`); `"hive"` is rejected for objects
+because nothing is repartitioned silently. Portable partition types are the
+integer and floating point types, string, boolean and date32.
+
+## What is in a resource
+
+```{r layout}
+list.files(file.path(src, "inst"), recursive = TRUE)
+```
+
+The resource is `pdarrow.dcf` (marker and portable metadata), `schema.arrows`,
+`inventory.tsv` (relative paths, sizes and MD5 sums) and `payload/` (the files
+Arrow reads). All paths are relative and the installed package is treated as
+read-only and relocatable. MD5 sums are computed once at authoring and verified
+only on an explicit audit; registration and validation never scan a payload.
+
+The manifest record, in `inst/projectData/manifest.dcf`, connects the resource
+to the loader. Hand-written fields such as `Title` survive reconciliation:
+
+```{r manifest}
+cat(readLines(file.path(src, "inst", "projectData", "manifest.dcf")), sep = "\n")
+```
+
+## Safety and conflicts
+
+* Saves are staged, verified and rolled back on failure. A killed R process is
+  recovered by the next writer from a journal of package-relative paths kept in
+  a staging directory (`.projectData.arrow-stage-*`); recovery can itself be
+  interrupted and repeated, and a journal that cannot be shown to belong to the
+  package it is found in (for example one copied or moved with absolute paths
+  from version 0.0.0.9001) is left untouched with instructions. Writers are
+  serialized by an operating-system lock on the persistent, empty file
+  `.projectData.arrow-lock` at the package root, which the system releases when
+  its holder exits, however it exits. Leave that file in place and add
+  `^\.projectData\.arrow-` to `.Rbuildignore` and `.projectData.arrow-*` to
+  `.gitignore`.
+* Only a resource this adapter can show it wrote (two of: its marker, a
+  manifest record of this adapter, its placeholder) is ever replaced, and only
+  with `overwrite = TRUE`.
+* Foreign placeholders in `data/`, records owned by other loaders, duplicate
+  object names and malformed manifests abort a save before anything is written.
+  Records of other adapters (Seurat, Monocle 3) and hand-written fields such as
+  `Title` are preserved.
+* A manifest record of this adapter whose resource directory or placeholder is
+  missing is never dropped silently. `write_arrow_manifest()` and any
+  `save_arrow_dataset()` in that package stop before writing, naming the record
+  and the missing path; restore the files, or delete the records on purpose with
+  `write_arrow_manifest(prune_stale = TRUE)`.
+* Mixed packages work without the adapter installed: ordinary datasets resolve,
+  and the Arrow resources are reported as `unavailable-loader`.
+
+## Limits
+
+Local files only; ORC and remote filesystems are out of scope. Corrupt payload
+bytes that keep the recorded size surface at first scan (Dataset) or first
+access (Table), not at registration. The adapter does not convert IPC streams to
+Parquet. The Arrow versions, platforms and codecs that were exercised are listed
+in `NEWS.md`; others were not.
+
+A recipe for building a large demonstration package from the MassIVE-KB
+candidate-spectra TSV is in `system.file("recipes", "massivekb.R", package =
+"projectData.arrow")`; it is opt-in and never runs in checks.
+
+```{r cleanup, include = FALSE}
+unlink(work, recursive = TRUE)
+```

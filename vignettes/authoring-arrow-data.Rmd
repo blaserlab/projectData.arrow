@@ -1,0 +1,331 @@
+---
+title: "Authoring a data package with Arrow tables"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Authoring a data package with Arrow tables}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+
+# The worked example needs arrow, dplyr and callr (a fresh R session is
+# started at the end). Where they are missing the code is shown but not run.
+have_stack <- all(vapply(
+  c("projectData", "arrow", "dplyr", "callr"),
+  requireNamespace, logical(1), quietly = TRUE
+))
+knitr::opts_chunk$set(eval = have_stack)
+```
+
+This vignette is for **dataset authors**: people who want to ship a table as a
+native Arrow object inside an ordinary R package. People who only *use* such a
+package should read `vignette("using-arrow-data", package = "projectData.arrow")`.
+The formats, the files a resource contains, ownership rules and limits are in
+`vignette("storage", package = "projectData.arrow")`.
+
+## The problem, and who does what
+
+A large table is awkward to ship as an `.rda` file: it is loaded whole, and
+every analyst pays for all of it before filtering anything. Arrow can scan
+Parquet and similar files in place, reading only the columns and partitions a
+query needs, but a data package needs help at both ends. Something has to copy
+or write the files into the package so that they survive installation, and
+something has to open them, on first access, from a read-only installation. If
+the table is comfortable in memory, ship it as an ordinary `.rda` dataset
+instead; no adapter is needed.
+
+| `projectData` (core) | `projectData.arrow` (this adapter) |
+|---|---|
+| Registers installed data packages, builds the catalog from metadata | Declares the loaders `projectData.arrow::dataset` and `projectData.arrow::table` |
+| Resolves names, attaches collections, handles conflicts | Saves a table into a package source tree, writes the placeholder and manifest entry |
+| Opens a resource lazily on first access, caches and retries it | Opens the files as a native Arrow Dataset or Table |
+
+`projectData` is described in `vignette("projectData", package = "projectData")`
+and the adapter mechanism in `vignette("adapters", package = "projectData")`.
+The same division of work is used by `projectData.monocle3` and
+`projectData.Seurat` for single-cell objects.
+
+You choose, once, what analysts receive:
+
+| You want | Choose | Returned object |
+|---|---|---|
+| Repeated scans, column projection and partition pruning, queries larger than memory | `access = "dataset"` (the default for Parquet, IPC files, text and NDJSON) | `arrow::Dataset`, disk-backed |
+| A table in memory from the first access | `access = "table"` (the only choice for Feather v1 and IPC streams) | `arrow::Table`, in memory |
+
+## Prerequisites
+
+Authoring needs `arrow` (installed with this package) in addition to
+`projectData`. The data package you create lists `projectData.arrow` in
+`Suggests`, and its analysts install it once:
+
+```{r install, eval = FALSE}
+install.packages("pak")
+pak::pak(c("projectData", "blaserlab/projectData.arrow"))
+```
+
+```{r libs, message = FALSE}
+library(projectData.arrow)
+work <- file.path(tempdir(), "authoring-demo")
+dir.create(work)
+```
+
+## 1. Create a small table
+
+A table of peptide-spectrum matches (PSMs). In practice this is your real data,
+or the path of a file or directory that already holds it (see
+`vignette("storage")`).
+
+```{r psms}
+psms <- data.frame(
+  charge = c(2L, 2L, 3L, 3L, 4L),
+  source_file = c("a.mzML", "a.mzML", "b.mzML", "c.mzML", "c.mzML"),
+  peptide = c("AK", "BK", "CK", "DK", NA)
+)
+```
+
+## 2. Prepare an ordinary R package
+
+A data package is an R package whose source directory has a `DESCRIPTION`
+(create it as you would any other, for example with
+`usethis::create_package()`). The adapter requires only that the directory has a
+`DESCRIPTION` with a `Package` field, because `save_arrow_dataset()` refuses to
+write anywhere else.
+
+```{r skeleton}
+pkg <- file.path(work, "peptideData")
+dir.create(file.path(pkg, "R"), recursive = TRUE)
+writeLines(c(
+  "Package: peptideData",
+  "Title: Example Peptide-Spectrum Matches",
+  "Version: 0.1.0",
+  "Authors@R: person('Ada', 'Author', email = 'ada@example.com', role = c('aut', 'cre'))",
+  "Description: A tiny data package that ships a Parquet Dataset of peptide-spectrum matches.",
+  "License: MIT + file LICENSE",
+  "Suggests: projectData.arrow",
+  "Encoding: UTF-8"
+), file.path(pkg, "DESCRIPTION"))
+writeLines(c("YEAR: 2026", "COPYRIGHT HOLDER: Ada Author"), file.path(pkg, "LICENSE"))
+writeLines(character(), file.path(pkg, "NAMESPACE"))
+```
+
+`projectData.arrow` is listed in `Suggests`: your users need it only to open the
+data, and projectData loads it (without attaching it) from the manifest. If you
+distribute the package from a repository that does not carry
+`projectData.arrow`, add it to `Remotes` as well.
+
+## 3. Save the table into the package
+
+`save_arrow_dataset()` takes a path or an object. Here the data frame is written
+as Parquet, partitioned by `charge`, and returned to analysts as a Dataset:
+
+```{r save}
+res <- save_arrow_dataset(psms, "psms", package_dir = pkg, partitioning = "charge")
+```
+
+`name` must be a syntactically valid R name; it becomes the saved directory, the
+placeholder, the manifest resource and the object analysts will use. In one
+transaction the call wrote the resource (`inst/extdata/psms.pdarrow/`), a
+placeholder (`data/psms.rda`) and the manifest record, and it returns,
+invisibly, a list describing what happened:
+
+```{r result}
+str(res[c("name", "format", "access", "manifest_status", "replaced")])
+```
+
+The call does not modify `psms` and does not edit `R/data.R`. It validates
+everything first (the name, the input, existing files and the manifest), builds
+the files in a hidden staging directory inside the package, checks them with the
+loader's own validation, and only then moves them into place. If anything fails
+the previous state is restored. For the locking and recovery rules, see
+`vignette("storage")`.
+
+## 4. The generated package layout
+
+```{r layout}
+list.files(pkg, recursive = TRUE, all.files = TRUE)
+```
+
+* `inst/extdata/psms.pdarrow/` is the resource: the Parquet files under
+  `payload/`, one directory per `charge`, plus metadata that records the schema
+  and the chosen access.
+* `data/psms.rda` is the **placeholder**.
+* `inst/projectData/manifest.dcf` is the manifest record.
+* `.projectData.arrow-lock` is the persistent lock that serializes writers.
+  Leave it in place, and add `^\.projectData\.arrow-` to `.Rbuildignore` and
+  `.projectData.arrow-*` to `.gitignore`.
+
+### The placeholder is not the data
+
+The placeholder is mandatory, not configurable. It exists so that `data()`,
+`R CMD check` and roxygen2 treat the dataset conventionally. It is a small
+classed character vector whose elements are instructions, readable with base R
+alone, without projectData or this package:
+
+```{r placeholder}
+e <- new.env()
+load(file.path(pkg, "data", "psms.rda"), envir = e)
+e$psms[c("status", "step_2", "alternative")]
+```
+
+`data("psms")` therefore gives only this text, and, if you load it into the
+global environment, it can mask the real object attached by projectData. Remove
+it with `rm(psms)` and use `projectData::data_attach()` or
+`projectData::data_get()`.
+
+## 5. The manifest
+
+```{r manifest}
+writeLines(readLines(file.path(pkg, "inst", "projectData", "manifest.dcf")))
+```
+
+`Source` uses the **installed** layout (`extdata/psms.pdarrow`, not
+`inst/extdata/psms.pdarrow`). Each resource declares exactly one object. The
+manifest takes precedence over the placeholder for the same name, so
+projectData resolves the resource through the loader and never offers the
+placeholder as the dataset. (`AdapterExport: projectData_loaders` is the
+default and is omitted.)
+
+`save_arrow_dataset()` registers the resource itself, so for the usual workflow
+you never call `write_arrow_manifest()`. It is for reconciling the manifest with
+what is on disk when files and manifest have drifted apart, for example:
+
+* you copied a finished `.pdarrow` resource and its placeholder into the package
+  from another checkout, or restored them after an incomplete `git clone`;
+* the manifest was deleted or damaged, and its records must be rebuilt;
+* you deleted a resource on purpose, and its record must be removed.
+
+It returns, invisibly, a data frame with one row per resource, and it is
+idempotent: when nothing changes, the file is not rewritten.
+
+```{r reconcile}
+status <- write_arrow_manifest(package_dir = pkg)
+status
+```
+
+To see it do some work, delete the manifest and reconcile it. The record is
+rebuilt from the resource and its placeholder:
+
+```{r rebuild}
+manifest <- file.path(pkg, "inst", "projectData", "manifest.dcf")
+file.remove(manifest)
+status <- write_arrow_manifest(package_dir = pkg)
+status
+file.exists(manifest)
+```
+
+Reconciliation covers only records owned by this adapter. Records of other
+adapters and hand-written fields such as `Title` are preserved, and a manifest
+that cannot be parsed is never overwritten. A record of this adapter whose
+resource directory or placeholder has gone missing is *stale*: it is never
+dropped silently, and `write_arrow_manifest()` and every
+`save_arrow_dataset()` in that package stop, before writing, with an error of
+class `projectData.arrow_stale_manifest` that names the record and the missing
+path. Restore the files, or delete the record on purpose with
+`write_arrow_manifest(prune_stale = TRUE)`. Reconciliation never deletes a
+resource or a placeholder.
+
+## 6. Document the dataset
+
+`save_arrow_dataset()` never edits `R/data.R` and tells you when it finds no
+`"psms"` documentation line. Document the dataset as you would any other:
+
+```{r document}
+writeLines(c(
+  "#' Example peptide-spectrum matches",
+  "#'",
+  "#' @format An Arrow Dataset with columns `charge` (integer), `source_file`",
+  "#'   and `peptide` (character).",
+  "#' @details Access with `projectData::data_attach()`.",
+  "#' @source Synthetic.",
+  "\"psms\""
+), file.path(pkg, "R", "data.R"))
+```
+
+In a real package run `devtools::document()` to generate `man/psms.Rd`. To keep
+this example free of roxygen2, write the equivalent Rd file directly:
+
+```{r rd}
+dir.create(file.path(pkg, "man"))
+writeLines(c(
+  "\\name{psms}", "\\alias{psms}", "\\docType{data}",
+  "\\title{Example peptide-spectrum matches}",
+  "\\format{An Arrow Dataset with columns charge, source_file and peptide.}",
+  "\\description{Access it with \\code{projectData::data_attach()}.}",
+  "\\keyword{datasets}"
+), file.path(pkg, "man", "psms.Rd"))
+```
+
+Practical notes for the real package:
+
+* The placeholder `data/<name>.rda` must be **part of the package source**. If
+  your `.gitignore` excludes `*.rda`, add `!data/<name>.rda`, or the placeholder
+  (and with it the manifest record) will be missing from fresh checkouts.
+* Keep the script that builds the table in `inst/data-raw/`.
+* The Arrow files count towards the size of the package. Check the size limits
+  of wherever you distribute it.
+
+## 7. Build and install the data package
+
+Installation is ordinary. Here it goes into a temporary library:
+
+```{r install-pkg}
+lib <- file.path(work, "library")
+dir.create(lib)
+install.packages(pkg, lib = lib, repos = NULL, type = "source", quiet = TRUE)
+list.files(file.path(lib, "peptideData", "extdata", "psms.pdarrow"))
+```
+
+The installed resource is read-only data: nothing below writes to it.
+
+## 8. Retrieve it in a fresh R session
+
+The check that matters is the one an analyst performs: a new session, in which
+nothing from this vignette exists, attaches the installed package and uses the
+data. `callr` starts that session here; in real use you would simply restart R.
+
+```{r fresh}
+fresh <- callr::r(
+  function(lib) {
+    projectData::data_config(messages = FALSE)
+    projectData::data_attach("peptideData", lib.loc = lib)
+    counts <- psms |>
+      dplyr::group_by(charge) |>
+      dplyr::summarise(n = dplyr::n()) |>
+      dplyr::arrange(charge) |>
+      dplyr::collect()
+    list(class = class(psms)[[1L]], counts = counts)
+  },
+  args = list(lib = lib),
+  libpath = c(lib, .libPaths())
+)
+fresh$class
+fresh$counts
+```
+
+The class is `FileSystemDataset`, an Arrow Dataset, and the grouped counts
+agree with the data frame saved in step 1:
+
+```{r verify}
+identical(fresh$counts$n, as.integer(table(psms$charge)))
+```
+
+What a retrieval does, how to query the Dataset, and what to do when something
+fails are in `vignette("using-arrow-data", package = "projectData.arrow")`.
+
+## Replacing a dataset
+
+Saving a name that already exists needs `overwrite = TRUE`, and only replaces
+a resource this adapter can show it wrote (two of: its marker, a manifest
+record of this adapter, its placeholder). A foreign placeholder in `data/`, a
+record owned by another loader, a duplicate object name or a malformed manifest
+aborts the save before anything is written; see `vignette("storage")`.
+
+```{r overwrite, error = TRUE}
+save_arrow_dataset(psms, "psms", package_dir = pkg)
+```
+
+```{r cleanup, include = FALSE}
+unlink(work, recursive = TRUE)
+```

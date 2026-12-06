@@ -1,0 +1,317 @@
+---
+title: "Using Arrow data from a data package"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Using Arrow data from a data package}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+have_stack <- all(vapply(
+  c("projectData", "arrow", "dplyr"),
+  requireNamespace, logical(1), quietly = TRUE
+))
+knitr::opts_chunk$set(eval = have_stack)
+```
+
+This vignette is for **researchers who use** a data package that ships Arrow
+tables through `projectData.arrow`. If you are creating such a package, read
+`vignette("authoring-arrow-data", package = "projectData.arrow")`. How the files
+are stored and which formats exist is in
+`vignette("storage", package = "projectData.arrow")`. For the general
+projectData workflow (install, attach, use, conflicts) see
+`vignette("projectData", package = "projectData")`; this vignette covers only
+what is specific to Arrow data. What projectData does and what this adapter does
+are kept apart below.
+
+## What you need
+
+* The **data package** (installed like any package) and **projectData**.
+* **projectData.arrow**, installed. You never call `library()` on it: the data
+  package's manifest names it and projectData loads its namespace when needed.
+  It brings **arrow** with it.
+* **dplyr** for the verbs used below (`filter()`, `count()`, `collect()`, ...).
+  Arrow implements them for its own objects, but they are dplyr's generics, so
+  you attach dplyr or call it with `::`.
+
+```{r install, eval = FALSE}
+install.packages("pak")
+pak::pak(c("projectData", "blaserlab/projectData.arrow", "dplyr"))
+```
+
+## A demonstration package
+
+To keep this vignette self-contained it builds two throwaway data packages in a
+temporary library, using the authoring tools described in the other vignette.
+Each holds the `psms` Parquet Dataset from that vignette (columns `charge`,
+`source_file`, `peptide`), a small `events` table stored as an IPC stream (which
+comes back as a Table), and an ordinary `.rda` dataset. Skip this chunk in real
+use, and omit `lib.loc` below.
+
+```{r fixtures, message = FALSE}
+library(projectData)
+source(system.file("examples", "demo-package.R", package = "projectData.arrow"))
+
+work <- file.path(tempdir(), "using-demo")
+dir.create(work)
+lib <- file.path(work, "library")
+dir.create(lib)
+invisible(suppressMessages(demo_data_package(work, lib, name = "demoArrowData")))
+invisible(suppressMessages(demo_data_package(work, lib, name = "otherArrowData")))
+```
+
+## Attach, and what is registered
+
+```{r attach}
+data_config(messages = FALSE)
+data_attach("demoArrowData", lib.loc = lib)
+as.data.frame(data_catalog())[, c("resource", "origin", "state", "storage", "loader_status")]
+```
+
+projectData reads the package's manifest and records each resource. The
+manifest names the adapter (`AdapterPackage: projectData.arrow`), so projectData
+knows which loader will open it, and `origin` is `manifest` (the ordinary
+dataset comes from the package's data index instead). Nothing was opened: the
+state is `unopened`, no Arrow reader exists, and the loader has not yet been
+resolved (`storage` is `unknown` and `loader_status` `unresolved` until the
+adapter has been loaded, which happens on first access). You do not need to call
+`data_loader_adapter()` when the manifest names the adapter.
+
+## When is the Dataset actually opened?
+
+On first access, and only then. This is projectData behavior (deferred access):
+
+```{r first-access}
+class(psms)[[1L]]
+as.data.frame(data_catalog())[, c("resource", "state", "storage", "loader_status")]
+```
+
+Now `psms` is `ready`, `storage` is `disk-backed` and the loader is
+`registered`. The retrieval is done by **projectData.arrow**: it checks the
+installed resource against its recorded metadata (file names and sizes, not
+contents), and opens a **Dataset**, a handle onto the Parquet files in the
+installed package. Retrieval reads no data. The handle is cached, so a second
+access returns the very same object, and you can scan it as often as you like:
+
+```{r cached}
+identical(psms, data_get("psms", collection = "demoArrowData"))
+```
+
+To open objects without attaching, or in scripts and functions, prefer
+`data_get()`, as above.
+
+## A Dataset is a handle; a query is a plan; `collect()` runs it
+
+The retrieved Dataset describes the data but holds none of it in R:
+
+```{r schema}
+psms$schema
+```
+
+Arrow's dplyr verbs on a Dataset do not compute anything either. `filter()`,
+`group_by()`, `count()` and friends build a **query**, and Arrow decides which
+files and columns it has to read only when the query runs:
+
+```{r query}
+q <- psms |>
+  dplyr::filter(charge >= 3L) |>
+  dplyr::count(source_file)
+class(q)[[1L]]
+```
+
+`collect()` executes the query and returns the result to R as an ordinary
+tibble, which is the point at which memory is used, and the only size that
+matters is the size of the result:
+
+```{r collect}
+dplyr::collect(q)
+```
+
+Grouped summaries work the same way. Here are the exact counts per charge state:
+
+```{r grouped}
+psms |>
+  dplyr::group_by(charge) |>
+  dplyr::summarise(n = dplyr::n()) |>
+  dplyr::arrange(charge) |>
+  dplyr::collect()
+```
+
+The same Dataset can be scanned again with a different question, without
+reopening anything:
+
+```{r grouped-2}
+psms |>
+  dplyr::filter(charge == 2L) |>
+  dplyr::count(source_file, sort = TRUE) |>
+  dplyr::collect()
+```
+
+This adapter never collects to a `data.frame` on your behalf, and never turns a
+Dataset into a Table silently. "Disk-backed" does not mean memory-free: joins,
+sorts and the final result of a query are still bounded by memory.
+
+## Resources that return a Table
+
+Some resources are stored in a form Arrow cannot scan in place (Feather v1 and
+IPC streams), or were saved by the author with `access = "table"`. They return
+an Arrow **Table** instead, which lives in memory:
+
+```{r table}
+class(events)[[1L]]
+as.data.frame(data_catalog())[, c("resource", "state", "storage", "loader_status")]
+```
+
+Materialization happens once, at the first retrieval: the adapter reads the
+whole file into memory then, declares `storage` as `memory`, and caches the
+Table, so every later access returns the same object without reading the file
+again. The whole table therefore occupies your session's memory for as long as
+the Table is cached, which is why Datasets are the default wherever the format
+allows them. Verbs work on a Table as well, and `collect()` (or
+`as.data.frame()`) returns a tibble (or data frame):
+
+```{r table-query}
+events |>
+  dplyr::count(kind) |>
+  dplyr::arrange(kind) |>
+  dplyr::collect()
+```
+
+## The placeholder is not the data
+
+A data package that uses this adapter also contains a small `.rda` placeholder
+for each Arrow resource, so that `data()` and the help system work
+conventionally. `data()` loads only that placeholder:
+
+```{r placeholder}
+e <- new.env()
+data_package <- "demoArrowData"
+data("psms", package = data_package, lib.loc = lib, envir = e)
+class(e$psms)
+e$psms[c("status", "step_2")]
+```
+
+If you load it into the global environment it can mask the deferred binding:
+run `rm(psms)`, or retrieve the real object explicitly with
+`projectData::data_get("psms", collection = "demoArrowData")`. Resolution does
+not depend on it: because the manifest names the loader, projectData resolves
+`psms` through the manifest (`origin` is `manifest` above) even though a
+placeholder of the same name exists in `data/`. Without a manifest record,
+projectData would fall back to the `.rda` and offer only the placeholder.
+
+## How names are resolved
+
+Each saved dataset is one resource that provides **exactly one object, with the
+same name**. After `data_attach()` the name is bound on the search path;
+`data_get(name, collection =)` and `data_get(name, package =)` reach it without
+that. Several data packages can be used at once, and two of them may define the
+same name. This is handled by projectData, not by the adapter, and it never
+picks a winner by attachment order:
+
+```{r conflict, error = TRUE}
+data_attach("otherArrowData", lib.loc = lib, id = "other")
+psms
+```
+
+Resolve it in any of the ways described in the "Conflicts" section of
+`vignette("projectData", package = "projectData")`. The most robust for scripts
+is to say which collection you mean:
+
+```{r qualified}
+other <- data_get("psms", collection = "other")
+class(other)[[1L]]
+```
+
+(Use `data_prefer()` or `data_primary()` to decide once for a whole session.)
+
+## What happens after `data_detach()`
+
+```{r detach}
+data_detach()
+nrow(data_collections())
+psms_handle <- other
+dplyr::count(psms_handle, charge) |>
+  dplyr::arrange(charge) |>
+  dplyr::collect()
+```
+
+`data_detach()` forgets the collections and their cached objects. It does not
+delete any files and does not invalidate objects you hold, so a Dataset you kept
+still works. But a Dataset **reads from the installed data package**, on every
+scan. Keep that in mind:
+
+* Do not remove, reinstall or update the data package in the same session while
+  you hold a Dataset, and open it again in a new session afterwards. A Table is
+  already in memory and does not have this limit.
+* Save the results of your analysis (what `collect()` returned), not the
+  Dataset handle, if you need them later.
+* Attaching again opens the resource afresh: you get a second handle onto the
+  same files.
+
+<a id="troubleshooting"></a>
+
+## Troubleshooting
+
+### A resource is missing or damaged
+
+The loader validates the installed resource before every uncached opening,
+checking file names and sizes without reading data. Simulating a deleted file on
+a copy of the library:
+
+```{r damage, error = TRUE}
+lib2 <- file.path(work, "library2")
+dir.create(lib2)
+invisible(file.copy(file.path(lib, "demoArrowData"), lib2, recursive = TRUE))
+victim <- file.path(
+  lib2, "demoArrowData", "extdata", "psms.pdarrow", "payload", "charge=2", "part-0.parquet"
+)
+backup <- file.path(work, "part-0.parquet.backup")
+invisible(file.copy(victim, backup))
+
+data_attach("demoArrowData", lib.loc = lib2, id = "damaged")
+invisible(file.remove(victim))
+data_get("psms", collection = "damaged")
+```
+
+The catalog says so, and a second attempt fails the same way without trying
+again:
+
+```{r failed, error = TRUE}
+as.data.frame(data_catalog())[, c("collection", "resource", "state")]
+data_get("psms", collection = "damaged")
+```
+
+Restore the files (here, put the file back; in practice reinstall the data
+package), then retry:
+
+```{r retry}
+invisible(file.copy(backup, victim))
+data_retry("damaged")
+class(data_get("psms", collection = "damaged"))[[1L]]
+```
+
+If the damage already exists when you attach, `data_attach()` itself fails with
+the same message and registers nothing; restore the files and attach again.
+Bytes that were corrupted without changing a file's size are not found by this
+check; they surface at the first scan (Dataset) or first access (Table).
+
+### Common messages
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| Catalog shows `unavailable-loader`, or "adapter package 'projectData.arrow' is not installed" | The adapter is not installed. Other objects in the data package are unaffected | Install projectData.arrow, then `data_retry()` |
+| "missing payload file(s)" | A damaged installation | Reinstall the data package, then attach again (or `data_retry()` if already attached) |
+| Access returns a classed character vector that prints instructions | The `.rda` placeholder masks the real object | `rm(<name>)`, then `data_attach("<package>")` |
+| "ambiguous: it is provided by collections ..." | Two attached packages define the same name | `data_get(name, collection =)`, `data_prefer()` or `data_primary()` |
+| An opening failed once and keeps failing | projectData caches failures | Fix the cause, then `data_retry("<collection>")` |
+| An error naming a compression codec | A compressed text resource needs a codec this Arrow build lacks | Install an Arrow build that provides it (`arrow::codec_is_available()`), then `data_retry()` |
+| An Arrow conversion error from `collect()` on a text resource | A value late in a file does not match the declared type (checked only at the first scan) | Ask the author to declare `string` for such columns and re-save |
+| "Facade bindings mask objects elsewhere on the search path" | The dataset name equals an existing object | Use `data_get()`, or `data_attach(..., on_mask = "ignore")` |
+| A Dataset stops working after reinstalling the package | It reads from the installed files | Open it again in a new session |
+
+```{r cleanup, include = FALSE}
+try(data_detach(), silent = TRUE)
+unlink(work, recursive = TRUE)
+```

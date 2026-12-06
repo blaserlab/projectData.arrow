@@ -1,5 +1,20 @@
 # projectData.arrow 0.0.0.9002
 
+## Documentation
+
+* The README is rewritten to follow `projectData.monocle3` and
+  `projectData.Seurat`: who the adapter is for, installation (GitHub only; not on
+  CRAN or the blaserlab R-universe), a short author and analyst quickstart with a
+  peptide-spectrum match example, a supported-storage table, and a
+  troubleshooting table.
+* The single `adapter` vignette is replaced by three:
+  `vignette("authoring-arrow-data")` (author session, placeholder, manifest and
+  when to call `write_arrow_manifest()`, install, fresh-session retrieval),
+  `vignette("using-arrow-data")` (consumer session: Dataset handle, query and
+  `collect()`, Table materialization, detaching, troubleshooting) and
+  `vignette("storage")` (formats, partitioning, resource layout, safety, limits).
+  `vignette("adapter")` no longer exists.
+
 ## Transactions and locking
 
 * Rollback can be interrupted and repeated. Each undo step is decided from what
