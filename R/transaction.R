@@ -174,7 +174,10 @@ journal_decode <- function(x) {
 
 journal_append <- function(stage, ...) {
   fields <- journal_encode(c(...))
-  cat(paste0(paste(fields, collapse = "\t"), "\n"), file = file.path(stage, journal_name), sep = "", append = TRUE)
+  # Binary mode: text mode would turn "\n" into "\r\n" on Windows.
+  con <- file(file.path(stage, journal_name), open = "ab")
+  on.exit(close(con))
+  writeBin(charToRaw(enc2utf8(paste0(paste(fields, collapse = "\t"), "\n"))), con)
 }
 
 # `path` relative to `base`; both are absolute, canonical and share a prefix.
@@ -224,6 +227,8 @@ read_journal <- function(root, stage) {
   # A final line without its newline was being written when the writer died, so
   # the operation it announced never started.
   if (length(lines) && !endsWith(text, "\n")) lines <- lines[-length(lines)]
+  # Fields never hold a raw CR (journal_encode escapes it), so one at a line end is a CRLF ending.
+  lines <- sub("\r$", "", lines)
   if (!length(lines)) return(list(version = journal_version, ops = list(), committed = FALSE))
 
   fields <- lapply(strsplit(lines, "\t", fixed = TRUE), function(p) journal_decode(p))

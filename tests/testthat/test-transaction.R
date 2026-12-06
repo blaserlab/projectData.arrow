@@ -341,6 +341,22 @@ test_that("recovering a copied interrupted package changes only the copy", {
   expect_state(original, before)
 })
 
+test_that("a journal with CRLF line endings is read the same as one with LF", {
+  pkg <- new_pkg()
+  root <- projectData.arrow:::real_path(pkg)
+  stage <- file.path(root, paste0(projectData.arrow:::stage_prefix, "crlf"))
+  dir.create(stage)
+  lines <- c(paste("projectData.arrow-journal", "2", "tpkg", sep = "\t"), "committed")
+  read_with <- function(eol) {
+    writeBin(charToRaw(paste0(paste0(lines, eol), collapse = "")), file.path(stage, "journal.tsv"))
+    projectData.arrow:::read_journal(root, stage)
+  }
+  lf <- read_with("\n")
+  expect_null(lf$problem)
+  expect_true(lf$committed)
+  expect_equal(read_with("\r\n"), lf)
+})
+
 legacy_journal <- function(pkg, journal_for = pkg) {
   # A journal as written by 0.0.0.9001: absolute paths and no header.
   root <- projectData.arrow:::real_path(pkg)
