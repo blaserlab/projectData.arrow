@@ -1,5 +1,16 @@
 # projectData.arrow 0.0.0.9002
 
+## Manifest reconciliation
+
+* `write_arrow_manifest(prune_stale = TRUE)` no longer deletes the record of a
+  resource whose `.pdarrow` directory still exists but whose `pdarrow.dcf`
+  marker is missing or invalid. Discovery still ignores unmarked directories, so
+  none is ever registered, but a record's expected location is now checked
+  before it is judged stale. The damaged resource is reported as skipped with
+  the specific problem, and its record, including hand-written fields such as
+  `Title`, is kept, even when other stale records are pruned in the same write.
+  A genuinely missing directory or placeholder is still stale.
+
 ## Documentation
 
 * The README is rewritten to follow `projectData.monocle3` and

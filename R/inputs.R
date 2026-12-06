@@ -186,7 +186,7 @@ infer_value_type <- function(values) {
 
 # Reads partition keys out of payload-relative fragment paths.
 infer_partitioning <- function(spec, rel_paths) {
-  dirs <- lapply(strsplit(dirname(rel_paths), "/", fixed = TRUE), function(p) setdiff(p, "."))
+  dirs <- lapply(strsplit(dirname(rel_paths), "/", fixed = TRUE), function(p) p[p != "."])
   decode <- function(x) utils::URLdecode(x)
   if (identical(spec$style, "hive")) {
     keys <- lapply(dirs, function(p) sub("=.*$", "", p))

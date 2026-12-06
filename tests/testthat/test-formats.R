@@ -197,6 +197,23 @@ test_that("multi-fragment directories, directory partitioning and declared parti
   expect_equal(nrow(projectData.arrow:::read_resource(res_dir(pkg, "multi"))$inventory), 2L)
 })
 
+test_that("directory partitioning keeps repeated path components as separate levels", {
+  dir <- withr::local_tempdir()
+  for (p in list(c("2026", "2026", 1L), c("2026", "2025", 2L))) {
+    d <- file.path(dir, p[[1L]], p[[2L]])
+    dir.create(d, recursive = TRUE)
+    arrow::write_parquet(data.frame(row_id = as.integer(p[[3L]])), file.path(d, "part.parquet"))
+  }
+  pkg <- new_pkg()
+  save_quiet(dir, "years", package_dir = pkg, partitioning = c("collection_year", "analysis_year"))
+  ds <- open_saved(pkg, "years")
+  expect_s3_class(ds, "Dataset")
+  got <- dplyr::collect(dplyr::arrange(ds, row_id))
+  expect_equal(got$row_id, 1:2)
+  expect_equal(as.integer(got$collection_year), c(2026L, 2026L))
+  expect_equal(as.integer(got$analysis_year), c(2026L, 2025L))
+})
+
 test_that("schema drift outside the first fragment and key/column conflicts are rejected", {
   dir <- withr::local_tempdir()
   arrow::write_parquet(df[1:3, c("id", "score")], file.path(dir, "p1.parquet"))
