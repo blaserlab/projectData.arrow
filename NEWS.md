@@ -23,8 +23,19 @@
   A killed holder cannot leave a stale lock. The wait is bounded by
   `options(projectData.arrow.lock_timeout)` (30 seconds) and the timeout names
   the lock file. A lock *directory* left by 0.0.0.9001 is honoured while its
-  owner lives and removed afterwards. Add `.projectData.arrow-*` to `.gitignore`
-  (and keep `^\.projectData\.arrow-` in `.Rbuildignore`).
+  owner lives and removed afterwards. The removal is serialized by a short-lived
+  guard lock and re-checked under it, so a slow contender can no longer delete
+  the lock file another writer has just created and locked. A legacy directory
+  whose owner cannot be established is reported as such and never removed. Add
+  `.projectData.arrow-*` to `.gitignore` (and keep `^\.projectData\.arrow-` in
+  `.Rbuildignore`).
+* A second `save_arrow_dataset()` or `write_arrow_manifest()` on the package
+  being written, for example from a condition handler running inside a write, is
+  refused with class `projectData.arrow_reentrant_lock_error` before it recovers
+  or changes anything. Before, it was allowed to proceed and its release dropped
+  the outer writer's lock (on Unix; the process-wide lock cannot tell the calls
+  apart). The refusal is keyed by canonical package root, so a symbolic link to
+  the package is the same package.
 
 ## Manifest (user-visible)
 

@@ -228,3 +228,49 @@ test_that("corrupt payload bytes surface at scan time for a Dataset and at first
   expect_error(collect_any(ds))
   expect_error(open_saved(pkg, "tb"), class = "projectData.arrow_read_error")
 })
+
+# ---- which adapter a child session actually loads -----------------------------------
+
+expect_error_text <- function(object) {
+  err <- expect_error(object)
+  paste(c(conditionMessage(err), conditionMessage(err$parent)), collapse = "\n")
+}
+
+test_that("children are checked against the expected adapter installation, even when versions are equal", {
+  skip_if_not_installed("callr")
+  installed <- expected_installed_path()
+  libs <- file.path(tempfile("copies-"), c("lib_a", "lib_b"))
+  for (lib in libs) {
+    dir.create(lib, recursive = TRUE)
+    expect_true(all(file.copy(installed, lib, recursive = TRUE)))
+  }
+  copies <- file.path(libs, "projectData.arrow")
+  version <- function(path) as.character(read.dcf(file.path(path, "DESCRIPTION"), fields = "Version")[1L, 1L])
+  expect_equal(version(copies[[1L]]), version(copies[[2L]]))
+  load_adapter <- function() loadNamespace("projectData.arrow")$.packageName
+
+  # The first library on the path wins: lib_b is loaded, whichever copy the parent expects.
+  expect_equal(fresh(libs[[2L]], load_adapter, expected = copies[[2L]]), "projectData.arrow")
+  msg <- expect_error_text(fresh(libs[[2L]], load_adapter, expected = copies[[1L]]))
+  expect_match(msg, normalizePath(copies[[2L]], winslash = "/"), fixed = TRUE)
+  expect_match(msg, normalizePath(copies[[1L]], winslash = "/"), fixed = TRUE)
+  expect_match(msg, "was expected", fixed = TRUE)
+
+  # The check also runs when the child is expected to load the adapter and does not.
+  expect_match(expect_error_text(fresh(libs[[1L]], function() 1L, expected = copies[[1L]])),
+               "did not load projectData.arrow")
+  expect_equal(fresh(libs[[1L]], function() 1L, adapter = FALSE, expected = copies[[1L]]), 1L)
+})
+
+test_that("a writer child fails when it loads an adapter from somewhere other than the expected path", {
+  skip_if_not_installed("callr")
+  pkg <- new_pkg()
+  wrong <- file.path(tempfile("elsewhere-"), "projectData.arrow")
+  dir.create(wrong, recursive = TRUE)
+  p <- start_writer(pkg, function(pkg) TRUE, expected = wrong)
+  p$wait(60000)
+  msg <- paste(conditionMessage(tryCatch(p$get_result(), error = identity)), collapse = "\n")
+  expect_match(msg, normalizePath(wrong, winslash = "/"), fixed = TRUE)
+  expect_match(msg, expected_writer_path(), fixed = TRUE)
+  expect_true(isTRUE(start_writer(pkg, function(pkg) TRUE)$wait(60000)$get_result()))
+})

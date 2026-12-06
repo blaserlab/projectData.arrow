@@ -79,9 +79,47 @@ adapter_lib <- function() {
 
 install_into <- function(src, lib) demo$demo_install(src, lib)
 
-fresh <- function(libs, fn, args = list()) {
+# Where the adapter is installed for children that find it through a library
+# path: its own installation under R CMD check, otherwise the temporary
+# installation of the working tree.
+expected_installed_path <- function() {
+  lib <- adapter_lib()
+  path <- if (length(lib)) file.path(lib, "projectData.arrow") else find.package("projectData.arrow")
+  normalizePath(path, winslash = "/", mustWork = TRUE)
+}
+
+# Runs in a child, which must load the adapter from `expected` and nowhere else.
+# Two installations can report the same version, so the path is what is compared.
+# Self-contained (base R only), so it carries no reference to a test environment.
+check_child_adapter <- function(expected, require_loaded = TRUE) {
+  if (!"projectData.arrow" %in% loadedNamespaces()) {
+    if (require_loaded) stop("the child did not load projectData.arrow; expected it from '", expected, "'", call. = FALSE)
+    return(invisible(NULL))
+  }
+  got <- normalizePath(getNamespaceInfo(asNamespace("projectData.arrow"), "path"), winslash = "/", mustWork = FALSE)
+  if (!identical(got, normalizePath(expected, winslash = "/", mustWork = FALSE))) {
+    stop("the child loaded projectData.arrow from '", got, "' but '", expected, "' was expected", call. = FALSE)
+  }
+  invisible(got)
+}
+environment(check_child_adapter) <- globalenv()
+
+# Runs `fn(...)` in a fresh R session whose library path starts with `libs`, then
+# fails unless the adapter it loaded came from `expected`. `adapter = FALSE` is for
+# children that may legitimately never load it.
+fresh <- function(libs, fn, args = list(), adapter = TRUE, expected = expected_installed_path()) {
   skip_if_not_installed("callr")
-  callr::r(fn, args = args, libpath = c(libs, adapter_lib(), .libPaths()), show = FALSE)
+  runner <- function(fn, args, expected, adapter, check) {
+    result <- do.call(fn, args)
+    check(expected, require_loaded = adapter)
+    result
+  }
+  environment(runner) <- globalenv()
+  # What callr::r() does to its own function: a closure that kept its test
+  # environment would make the child load the adapter just to deserialize it.
+  environment(fn) <- globalenv()
+  callr::r(runner, args = list(fn, args, expected, adapter, check_child_adapter),
+           libpath = c(libs, adapter_lib(), .libPaths()), show = FALSE)
 }
 
 is_windows <- function() .Platform$OS.type == "windows"
@@ -189,13 +227,30 @@ leftovers <- function(pkg) {
 # environment, because a closure that kept its test environment would carry a
 # reference to whichever copy of the adapter the child deserialized first (an
 # older installed one), not the copy the child then loads for this run.
-start_writer <- function(pkg, body, args = list()) {
+start_writer <- function(pkg, body, args = list(), libs = character(), expected = expected_writer_path()) {
   environment(body) <- globalenv()
-  callr::r_bg(function(pkg, body, args) {
+  callr::r_bg(function(pkg, body, args, expected, check) {
     src <- Sys.getenv("PDARROW_SRC")
     if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)
+    check(expected)
     do.call(body, c(list(pkg), args))
-  }, list(pkg, body, args), libpath = .libPaths(), env = child_env())
+  }, list(pkg, body, args, expected, check_child_adapter), libpath = c(libs, .libPaths()), env = child_env())
+}
+
+# What a writer child loads: the working tree under devtools::test(), the
+# installation under test under R CMD check.
+expected_writer_path <- function() normalizePath(find.package("projectData.arrow"), winslash = "/", mustWork = TRUE)
+
+# Runs a writer in the foreground, with the same adapter check as start_writer().
+run_writer <- function(pkg, body, args = list()) {
+  environment(body) <- globalenv()
+  callr::r(function(pkg, body, args, expected, check) {
+    src <- Sys.getenv("PDARROW_SRC")
+    if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)
+    check(expected)
+    do.call(body, c(list(pkg), args))
+  }, list(pkg, body, args, expected_writer_path(), check_child_adapter),
+  libpath = .libPaths(), env = child_env(), show = FALSE)
 }
 
 wait_for <- function(path, procs = list(), timeout = 120) {

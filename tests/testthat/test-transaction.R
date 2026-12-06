@@ -48,13 +48,11 @@ test_that("a writer that exits abruptly is rolled back by the next writer to a c
   before <- fingerprint(pkg)
   for (at in c("after_place", "after_candidate")) {
     died <- tryCatch({
-      callr::r(function(pkg, at) {
-        src <- Sys.getenv("PDARROW_SRC")
-        if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)
+      run_writer(pkg, function(pkg, at) {
         options(projectData.arrow.fault = list(at = at, mode = "exit"))
         suppressMessages(save_arrow_dataset(data.frame(x = 1:3), "psms", package_dir = pkg, overwrite = TRUE,
                                             access = "table"))
-      }, list(pkg, at), libpath = .libPaths(), env = child_env(), show = FALSE)
+      }, list(at))
       FALSE
     }, error = function(e) TRUE)
     expect_true(died)
@@ -501,4 +499,183 @@ test_that("two writers waiting on a killed owner both get in, one at a time, aft
   expect_true("Title: Hand written title" %in% txt)
   for (nm in names_) expect_equal(collect_any(open_saved(pkg, nm))$nm, rep(nm, 3L))
   expect_equal(leftovers(pkg), character())
+})
+
+# ---- migration from the version 0.0.0.9001 lock directory ---------------------------
+
+# A live "legacy writer": a process that owns the 0.0.0.9001 lock directory.
+start_legacy_owner <- function(pkg, ready) {
+  start_writer(pkg, function(pkg, ready) {
+    legacy <- file.path(projectData.arrow:::real_path(pkg), ".projectData.arrow-lock")
+    dir.create(legacy)
+    writeLines(as.character(Sys.getpid()), file.path(legacy, "owner"))
+    file.create(ready)
+    Sys.sleep(600)
+  }, list(ready))
+}
+
+test_that("two new-version writers wait for a live legacy owner, then enter one at a time and both writes survive", {
+  skip_if_not_installed("callr")
+  pkg <- new_pkg()
+  root <- projectData.arrow:::real_path(pkg)
+  legacy <- file.path(root, ".projectData.arrow-lock")
+  owner_ready <- tempfile("owner-")
+  owner <- start_legacy_owner(pkg, owner_ready)
+  withr::defer(owner$kill())
+  expect_true(wait_for(owner_ready, list(owner)))
+
+  trace <- tempfile("trace-")
+  names_ <- c("n1", "n2")
+  # The first contender stalls longest between deciding the owner is dead and
+  # removing the directory, so the second has finished migrating, holds the lock
+  # and is inside its transaction when the first resumes.
+  dead_pause <- c(n1 = 1.5, n2 = 0.3)
+  ready <- vapply(names_, function(nm) tempfile(paste0("ready-", nm, "-")), "")
+  contenders <- Map(function(nm, flag) {
+    start_writer(pkg, function(pkg, nm, flag, trace, dead_pause) {
+      options(
+        projectData.arrow.lock_timeout = 120,
+        projectData.arrow.fault = list(
+          list(at = "lock_waiting", mode = "signal", signal = flag),
+          list(at = "legacy_owner_dead", mode = "trace", signal = trace, pause = dead_pause),
+          list(at = c("recovery_start", "before_commit"), mode = "trace", signal = trace),
+          list(at = "after_place", mode = "trace", signal = trace, pause = 2.5)
+        )
+      )
+      suppressMessages(save_arrow_dataset(data.frame(x = 1:3, nm = nm), nm, package_dir = pkg))
+      TRUE
+    }, list(nm, flag, trace, dead_pause[[nm]]))
+  }, names_, ready)
+  withr::defer(for (p in contenders) p$kill())
+
+  # Both writers are inside lock acquisition, blocked on the live owner, before it exits.
+  for (i in seq_along(ready)) expect_true(wait_for(ready[[i]], list(contenders[[i]])))
+  Sys.sleep(0.5)
+  expect_true(all(vapply(contenders, function(p) p$is_alive(), NA)))
+  expect_false(file.exists(trace))
+  expect_true(dir.exists(legacy))
+  expect_false(file.exists(file.path(pkg, "data", "n1.rda")) || file.exists(file.path(pkg, "data", "n2.rda")))
+
+  owner$kill()
+  owner$wait(30000)
+  for (p in contenders) p$wait(120000)
+  expect_true(all(vapply(contenders, function(p) isTRUE(p$get_result()), NA)))
+
+  # Both resumed from the stall after the first migration, and the stalled one
+  # did not disturb the lock file: each writer's recovery and commit lines are adjacent.
+  lines <- strsplit(trimws(readLines(trace)), " ", fixed = TRUE)
+  expect_equal(sum(vapply(lines, `[`, "", 1L) == "legacy_owner_dead"), 2L)
+  entered <- Filter(function(l) l[[1L]] != "legacy_owner_dead", lines)
+  expect_equal(vapply(entered, `[`, "", 1L), rep(c("recovery_start", "after_place", "before_commit"), 2L))
+  pids <- vapply(entered, `[`, "", 2L)
+  expect_equal(pids[1:3], rep(pids[[1L]], 3L))
+  expect_equal(pids[4:6], rep(pids[[4L]], 3L))
+  expect_false(identical(pids[[1L]], pids[[4L]]))
+
+  expect_false(dir.exists(legacy))
+  expect_true(file.exists(legacy))
+  expect_equal(leftovers(pkg), character())
+  txt <- manifest_text(pkg)
+  expect_equal(sort(sub("^Resource: ", "", grep("^Resource: ", txt, value = TRUE))), sort(names_))
+  for (nm in names_) expect_equal(collect_any(open_saved(pkg, nm))$nm, rep(nm, 3L))
+})
+
+test_that("a legacy lock directory whose owner cannot be established is reported as such and left in place", {
+  withr::local_options(projectData.arrow.lock_timeout = 0.3)
+  for (owner_file in list(NULL, "not-a-pid", "")) {
+    pkg <- new_pkg()
+    legacy <- file.path(projectData.arrow:::real_path(pkg), ".projectData.arrow-lock")
+    dir.create(legacy)
+    if (!is.null(owner_file)) writeLines(owner_file, file.path(legacy, "owner"))
+    err <- expect_error(save_quiet(df, "psms", package_dir = pkg), class = "projectData.arrow_lock_error")
+    expect_match(conditionMessage(err), "owner could not be established")
+    expect_match(conditionMessage(err), "0.0.0.9001", fixed = TRUE)
+    expect_match(conditionMessage(err), file.path(legacy, "owner"), fixed = TRUE)
+    expect_no_match(conditionMessage(err), "still running")
+    expect_true(dir.exists(legacy))
+    expect_false(file.exists(file.path(pkg, "data", "psms.rda")))
+  }
+  # A live owner is named instead.
+  pkg <- new_pkg()
+  legacy <- file.path(projectData.arrow:::real_path(pkg), ".projectData.arrow-lock")
+  dir.create(legacy)
+  writeLines(as.character(Sys.getpid()), file.path(legacy, "owner"))
+  err <- expect_error(save_quiet(df, "psms", package_dir = pkg), class = "projectData.arrow_lock_error")
+  expect_match(conditionMessage(err), paste0("process ", Sys.getpid(), ", which is still running"))
+})
+
+# ---- re-entry from the same process ---------------------------------------------------
+
+# Calls `nested()` from a message handler of a save, that is, while the save holds the lock.
+save_with_nested <- function(pkg, nested, name = "outer") {
+  suppressMessages(withCallingHandlers(
+    save_arrow_dataset(data.frame(x = 1:3), name, package_dir = pkg),
+    message = function(m) nested(m)
+  ))
+}
+
+test_that("a condition handler cannot re-enter a write on the package that is being written", {
+  pkg <- new_pkg()
+  seen <- list()
+  nested <- function(m) {
+    if (length(seen)) return()
+    before <- fingerprint(pkg)
+    seen <<- list(
+      save = tryCatch(save_arrow_dataset(data.frame(y = 1), "inner", package_dir = pkg), error = identity),
+      manifest = tryCatch(write_arrow_manifest(pkg, prune_stale = TRUE), error = identity),
+      unchanged = identical(before, fingerprint(pkg))
+    )
+  }
+  expect_no_error(save_with_nested(pkg, nested))
+  expect_s3_class(seen$save, "projectData.arrow_reentrant_lock_error")
+  expect_s3_class(seen$manifest, "projectData.arrow_reentrant_lock_error")
+  expect_s3_class(seen$save, "projectData.arrow_lock_error")
+  expect_true(seen$unchanged)
+  # The outer transaction committed as one coherent unit.
+  expect_equal(sub("^Resource: ", "", grep("^Resource: ", manifest_text(pkg), value = TRUE)), "outer")
+  expect_equal(collect_any(open_saved(pkg, "outer"))$x, 1:3)
+  expect_false(file.exists(file.path(pkg, "data", "inner.rda")))
+  expect_equal(leftovers(pkg), character())
+  # The nested refusal did not release the outer lock early or leave it held.
+  expect_no_error(save_quiet(df, "later", package_dir = pkg))
+})
+
+test_that("a re-entrant write through a symbolic link to the package is refused too", {
+  skip_if_no_dir_links()
+  pkg <- new_pkg()
+  link <- file.path(dirname(pkg), "linked")
+  expect_true(local_dir_link(pkg, link))
+  err <- NULL
+  nested <- function(m) {
+    if (is.null(err)) err <<- tryCatch(manifest_quiet(link), error = identity)
+  }
+  expect_no_error(save_with_nested(pkg, nested))
+  expect_s3_class(err, "projectData.arrow_reentrant_lock_error")
+})
+
+test_that("a different package can be written from inside a write, and writes work after an outer error", {
+  pkg <- new_pkg()
+  other <- new_pkg("other")
+  done <- FALSE
+  nested <- function(m) {
+    if (!done) {
+      done <<- TRUE
+      save_quiet(df, "psms", package_dir = other)
+    }
+  }
+  expect_no_error(save_with_nested(pkg, nested))
+  expect_true(file.exists(file.path(other, "data", "psms.rda")))
+  expect_true(file.exists(file.path(pkg, "data", "outer.rda")))
+
+  # An error escaping the handler aborts the outer write; the lock is not left held.
+  boom <- function(m) stop("boom")
+  expect_error(save_with_nested(pkg, boom, name = "second"), "boom")
+  expect_no_error(save_quiet(df, "third", package_dir = pkg))
+  expect_true(file.exists(file.path(pkg, "data", "third.rda")))
+  expect_equal(leftovers(pkg), character())
+
+  # So does an error inside the transaction itself.
+  with_fault("before_commit", expect_error(save_quiet(df, "fourth", package_dir = pkg)))
+  expect_no_error(save_quiet(df, "fourth", package_dir = pkg))
+  expect_no_error(manifest_quiet(other))
 })

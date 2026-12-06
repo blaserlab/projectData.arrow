@@ -46,11 +46,31 @@ manifest_rel <- "inst/projectData/manifest.dcf"
 
 # ---- locking ------------------------------------------------------------------
 
-lock_error <- function(...) abort_pdarrow(..., class = "projectData.arrow_lock_error")
+lock_error <- function(..., class = NULL) abort_pdarrow(..., class = c(class, "projectData.arrow_lock_error"))
+
+# Roots whose lock this process holds, by canonical path. The operating-system
+# lock cannot exclude a second acquisition from the same process (fcntl locks
+# belong to the process, and the inner release would drop the outer lock), so
+# a call that re-enters through a condition handler is refused here instead.
+held_locks <- new.env()
+
+lock_key <- function(root) {
+  key <- real_path(root)
+  if (.Platform$OS.type == "windows") tolower(key) else key
+}
 
 acquire_lock <- function(root, timeout = getOption("projectData.arrow.lock_timeout", 30)) {
   if (!is.numeric(timeout) || length(timeout) != 1L || is.na(timeout) || timeout < 0) {
     lock_error("`options(projectData.arrow.lock_timeout)` must be a non-negative number of seconds.")
+  }
+  key <- lock_key(root)
+  if (exists(key, envir = held_locks, inherits = FALSE)) {
+    lock_error(
+      "This R process is already writing to the package '", root, "' and holds its lock. ",
+      "save_arrow_dataset() and write_arrow_manifest() cannot be called for the same package from inside ",
+      "a condition handler (or any code) that runs during one of these writes; the nested call was refused ",
+      "before it changed anything.", class = "projectData.arrow_reentrant_lock_error"
+    )
   }
   path <- file.path(root, lock_name)
   deadline <- Sys.time() + timeout
@@ -78,35 +98,90 @@ acquire_lock <- function(root, timeout = getOption("projectData.arrow.lock_timeo
       "options(projectData.arrow.lock_timeout = <seconds>)."
     )
   }
-  handle
+  assign(key, TRUE, envir = held_locks)
+  structure(list(handle = handle, key = key), class = "projectData.arrow_lock")
 }
 
 # Version 0.0.0.9001 used a lock *directory* with a process id inside. A
 # directory at the lock path cannot be locked, so honour it for as long as its
-# recorded owner lives and remove it once the owner is gone.
+# recorded owner lives and remove it once the owner is gone. An owner that
+# cannot be established (no readable process id) is never assumed dead: it may
+# be a writer that has made the directory but not yet recorded itself.
+legacy_owner <- function(path) {
+  suppressWarnings(as.integer(tryCatch(
+    readLines(file.path(path, "owner"), n = 1L, warn = FALSE)[1L], error = function(e) NA_character_
+  )))
+}
+
 wait_for_legacy_lock <- function(path, deadline, timeout) {
+  signalled <- FALSE
   repeat {
     if (!dir.exists(path)) return(invisible())
-    owner <- suppressWarnings(as.integer(tryCatch(
-      readLines(file.path(path, "owner"), n = 1L, warn = FALSE), error = function(e) NA_character_
-    )))
-    if (length(owner) == 1L && !is.na(owner) && !process_alive(owner)) {
-      unlink(path, recursive = TRUE)
+    owner <- legacy_owner(path)
+    known <- length(owner) == 1L && !is.na(owner)
+    if (known && !process_alive(owner)) {
+      fault_point("legacy_owner_dead")
+      remove_legacy_lock(path, deadline, timeout)
       next
+    }
+    if (!signalled) {
+      fault_point("lock_waiting")
+      signalled <- TRUE
     }
     if (Sys.time() > deadline) {
       lock_error(
         "Timed out after ", format(timeout), " seconds: '", path, "' is a lock directory left by projectData.arrow ",
-        "0.0.0.9001", if (length(owner) == 1L && !is.na(owner)) paste0(" (process ", owner, ", still running)"),
-        ". If no R process is writing to this package, delete that directory; it is replaced by a lock file."
+        "0.0.0.9001, ",
+        if (known) paste0("held by process ", owner, ", which is still running.") else
+          paste0("and its owner could not be established (there is no readable process id in '",
+                 file.path(path, "owner"), "'), so it is not treated as stale."),
+        " If no R process is writing to this package, delete that directory; it is replaced by a lock file."
       )
     }
     Sys.sleep(0.05)
   }
 }
 
+# Replaces a dead owner's lock directory with the persistent lock file. Several
+# new-version writers can reach this together, and unlinking by path is not
+# atomic with the check that the path is still the stale directory: a slow
+# contender could delete the lock file another writer had just created and
+# locked. A guard lock serializes the removal, and the directory is checked
+# again under it, so nobody removes anything once the lock file exists. The
+# guard is deleted only after the migration is complete, when no later writer
+# can reach this code.
+remove_legacy_lock <- function(path, deadline, timeout) {
+  guard_path <- paste0(path, ".migrate")
+  remaining <- max(0, as.numeric(deadline - Sys.time(), units = "secs"))
+  guard <- tryCatch(
+    filelock::lock(guard_path, exclusive = TRUE, timeout = ceiling(remaining * 1000)),
+    error = function(e) {
+      lock_error("Could not open the lock migration file '", guard_path, "': ", conditionMessage(e),
+                 ". Check that the package directory is writable.")
+    }
+  )
+  if (is.null(guard)) {
+    lock_error("Timed out after ", format(timeout), " seconds waiting to replace the lock directory '", path, "'.")
+  }
+  on.exit({
+    try(filelock::unlock(guard), silent = TRUE)
+    try(unlink(guard_path), silent = TRUE)
+  })
+  if (dir.exists(path)) {
+    owner <- legacy_owner(path)
+    if (length(owner) == 1L && !is.na(owner) && !process_alive(owner)) {
+      unlink(path, recursive = TRUE)
+      if (!dir.exists(path)) file.create(path)
+    }
+  }
+  invisible()
+}
+
 release_lock <- function(lock) {
-  if (!is.null(lock)) try(filelock::unlock(lock), silent = TRUE)
+  if (!is.null(lock)) {
+    rm(list = lock$key, envir = held_locks)
+    try(filelock::unlock(lock$handle), silent = TRUE)
+  }
   invisible()
 }
 
@@ -469,6 +544,7 @@ rollback_transaction <- function(root, stage) {
 # journal that cannot be proven to belong to this package, or whose undo cannot
 # be completed, stops the writer and leaves everything as it is.
 recover_interrupted <- function(root) {
+  fault_point("recovery_start")
   stages <- list.files(root, pattern = paste0("^", gsub(".", "\\.", stage_prefix, fixed = TRUE)),
                        all.files = TRUE, full.names = TRUE)
   recovered <- character()
