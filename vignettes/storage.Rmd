@@ -53,7 +53,7 @@ stream are told apart by file contents; asking for a Dataset of an IPC stream
 fails before anything is written. `access = "table"` materializes any supported
 resource as a Table at first retrieval.
 
-Each of the formats below is saved into a small throwaway package source
+Each of the examples below is saved into a small throwaway package source
 directory:
 
 ```{r demo-source}
@@ -149,8 +149,7 @@ cat(readLines(file.path(src, "inst", "projectData", "manifest.dcf")), sep = "\n"
   recovered by the next writer from a journal of package-relative paths kept in
   a staging directory (`.projectData.arrow-stage-*`); recovery can itself be
   interrupted and repeated, and a journal that cannot be shown to belong to the
-  package it is found in (for example one copied or moved with absolute paths
-  from version 0.0.0.9001) is left untouched with instructions. Writers are
+  package it is found in is left untouched with instructions. Writers are        
   serialized by an operating-system lock on the persistent, empty file
   `.projectData.arrow-lock` at the package root, which the system releases when
   its holder exits, however it exits. Leave that file in place and add
