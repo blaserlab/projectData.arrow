@@ -223,12 +223,15 @@ plan_manifest <- function(existing, found, root, prune_stale = FALSE) {
   stale <- vapply(descriptors, function(d) {
     if (!mine(d) || !identical(d$source, paste0("extdata/", d$resource, resource_suffix))) return(NA_character_)
     row <- match(d$resource, found$resource)
-    if (is.na(row)) {
+    # Discovery has no row for a missing marker and an "invalid" row for a malformed
+    # one. Either way, an existing record with marker damage is kept as found.
+    if (is.na(row) || identical(found$status[row], "invalid")) {
       problem <- canonical_location_problem(root, d$resource)
       if (!is.null(problem)) {
         damaged[[d$resource]] <<- problem
         return(NA_character_)
       }
+      if (!is.na(row)) return(NA_character_)
       paste0("no resource directory inst/extdata/", d$resource, resource_suffix)
     } else if (identical(found$status[row], "no_placeholder")) {
       paste0("no placeholder data/", d$resource, ".rda")
@@ -254,7 +257,7 @@ plan_manifest <- function(existing, found, root, prune_stale = FALSE) {
   for (i in seq_len(nrow(found))) {
     r <- found[i, , drop = FALSE]
     if (!identical(r$status, "discovered")) {
-      if (!r$resource %in% removed_for_placeholder) add_report(r$resource, "skipped", r$reason)
+      if (!r$resource %in% c(removed_for_placeholder, names(damaged))) add_report(r$resource, "skipped", r$reason)
       next
     }
     desired <- desired_descriptor(r$resource, r$access)

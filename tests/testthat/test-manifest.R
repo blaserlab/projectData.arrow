@@ -401,16 +401,53 @@ test_that("a resource missing only its marker keeps its record under defaults an
 })
 
 test_that("pruning removes a genuinely missing resource but keeps the damaged one's record", {
-  pkg <- damaged_pkg(c("kept", "gone"))
-  unlink(res_dir(pkg, "gone"), recursive = TRUE)
-  expect_error(suppressWarnings(manifest_quiet(pkg)), class = "projectData.arrow_stale_manifest")
-  expect_warning(res <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
-  expect_equal(res$status[res$resource == "gone"], "removed")
-  expect_equal(res$status[res$resource == "kept"], "skipped")
-  txt <- manifest_text(pkg)
-  expect_false("Resource: gone" %in% txt)
-  expect_true("Resource: kept" %in% txt)
-  expect_damaged_intact(pkg)
+  marker_cases <- list(
+    missing = NULL,
+    invalid = c("Marker: not-an-arrow-marker", "MarkerVersion: 1")
+  )
+  expected_detail <- c(missing = "it has no pdarrow.dcf marker", invalid = "is not a projectData.arrow marker")
+  record <- function(pkg, id) {
+    txt <- manifest_text(pkg)
+    start <- which(txt == paste0("Resource: ", id))
+    txt[start:(start + which(c(txt[start:length(txt)], "") == "")[1L] - 2L)]
+  }
+  for (case in names(marker_cases)) {
+    pkg <- damaged_pkg(c("kept", "gone"))
+    marker <- file.path(res_dir(pkg, "kept"), "pdarrow.dcf")
+    if (!is.null(marker_cases[[case]])) writeLines(marker_cases[[case]], marker)
+    unlink(res_dir(pkg, "gone"), recursive = TRUE)
+    kept_files <- function() {
+      fingerprint(file.path(pkg, "inst", "extdata"))[, c("path", "md5")] |>
+        subset(startsWith(path, "kept.pdarrow"))
+    }
+    placeholder <- file.path(pkg, "data", "kept.rda")
+    files_before <- kept_files()
+    placeholder_before <- unname(tools::md5sum(placeholder))
+    manifest_before <- manifest_bytes(pkg)
+    kept_record <- record(pkg, "kept")
+    expect_true("Title: Hand written title" %in% kept_record, info = case)
+
+    expect_error(suppressWarnings(manifest_quiet(pkg)), class = "projectData.arrow_stale_manifest")
+    expect_identical(manifest_bytes(pkg), manifest_before)
+
+    w <- expect_warning(res <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+    expect_match(conditionMessage(w), paste0("kept: .*", expected_detail[[case]]), info = case)
+    expect_equal(res$status[res$resource == "gone"], "removed", info = case)
+    expect_equal(res$status[res$resource == "kept"], "skipped", info = case)
+    expect_true(attr(res, "written"))
+    expect_false("Resource: gone" %in% manifest_text(pkg))
+    expect_identical(record(pkg, "kept"), kept_record)
+    expect_identical(kept_files(), files_before)
+    expect_identical(unname(tools::md5sum(placeholder)), placeholder_before)
+    expect_equal(file.exists(marker), !is.null(marker_cases[[case]]), info = case)
+    expect_damaged_intact(pkg)
+
+    after_first <- manifest_bytes(pkg)
+    expect_warning(res2 <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+    expect_false(attr(res2, "written"))
+    expect_false(any(res2$status %in% c("added", "updated", "removed")))
+    expect_identical(manifest_bytes(pkg), after_first)
+  }
 })
 
 # ---- caller-registered loaders survive manifest writes ----------------------------

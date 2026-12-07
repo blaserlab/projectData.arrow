@@ -18,7 +18,10 @@
   interrupt. When `write_arrow_manifest(prune_stale = TRUE)` keeps the record of
   a damaged resource, that record is carried over unchanged and is the only one
   exempt from validation, for that write only; healthy records are still
-  validated by the registered loader.
+  validated by the registered loader. This now also holds when the marker
+  exists but is malformed (for example an invalid `Marker` field), not only when
+  it is missing; an invalid directory without an existing record is still never
+  registered.
 
 * Recovering an interrupted save no longer overwrites or deletes an unrelated
   file named `inst/projectData/manifest.dcf.restore`. Restoring the manifest
