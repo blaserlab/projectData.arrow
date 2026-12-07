@@ -346,6 +346,21 @@ manifest_records <- function(lines) {
   stats::setNames(blocks, ids)
 }
 
+# Id of no registered loader, so projectData skips only the loader's own validator.
+waived_loader <- "projectData.arrow::waived"
+
+# Replaces the Loader field of a record's lines, with its continuation lines.
+waive_loader <- function(lines) {
+  start <- grep("^Loader:", lines)
+  if (!length(start)) return(lines)
+  drop <- start[[1L]]
+  while (drop[length(drop)] < length(lines) && grepl("^[[:blank:]]", lines[drop[length(drop)] + 1L])) {
+    drop <- c(drop, drop[length(drop)] + 1L)
+  }
+  c(lines[seq_len(start[[1L]] - 1L)], paste0("Loader: ", waived_loader),
+    lines[seq_along(lines) > drop[length(drop)]])
+}
+
 # Writes `descriptors` to `file` (not necessarily the manifest) with projectData's
 # validated writer, which also reads the text back to confirm it round-trips.
 #
@@ -380,9 +395,25 @@ write_manifest_candidate <- function(descriptors, file, root, tolerate = charact
         stop("kept record(s) ", paste0("'", missing, "'", collapse = ", "), " not found in the existing manifest")
       }
       records <- c(healthy, old)[ids]
-      writeLines(c("ManifestVersion: 1", unlist(lapply(records, function(r) c("", r)), use.names = FALSE)), file)
-      back <- vapply(read_existing_manifest(file), function(d) d$resource, "")
-      if (!identical(back, ids)) stop("the assembled manifest does not reproduce the planned records")
+      assemble <- function(records) c("ManifestVersion: 1", unlist(lapply(records, function(r) c("", r)), use.names = FALSE))
+      writeLines(assemble(records), file)
+      # Validate the whole candidate with projectData's own reader, which applies
+      # the metadata rules to every record and the rules that span records (unique
+      # resources and object names). The kept records go through it too, except
+      # that their Loader is replaced by an unregistered id in a scratch copy, so
+      # the one check that needs the damaged resource (the loader's validator) is
+      # the only thing skipped. The candidate itself keeps the original text.
+      waived <- records
+      waived[kept] <- lapply(waived[kept], waive_loader)
+      checked <- tempfile("waived-", tmpdir = dirname(file), fileext = ".dcf")
+      on.exit(unlink(checked), add = TRUE)
+      writeLines(assemble(waived), checked)
+      back <- with_loaders_registered(
+        projectData::data_manifest_validate(checked, root = root)
+      )
+      if (!identical(vapply(back, function(d) d$resource, ""), ids)) {
+        stop("the assembled manifest does not reproduce the planned records")
+      }
     }
   },
     error = function(e) {

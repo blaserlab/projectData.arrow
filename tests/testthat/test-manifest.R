@@ -542,6 +542,11 @@ test_that("mixed pruning waives only the kept record and still validates healthy
   expect_damaged_intact(pkg)
   expect_registry_restored(seen)
 
+  first <- manifest_bytes(pkg)
+  expect_warning(res2 <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+  expect_false(attr(res2, "written"))
+  expect_identical(manifest_bytes(pkg), first)
+
   # The waiver was local to that write: the damaged record is validated again.
   seen$resources <- character()
   expect_error(
@@ -613,4 +618,63 @@ for (case in names(prune_variations)) local({
     expect_false(attr(res2, "written"), info = case)
     expect_identical(manifest_bytes(pkg), first)
   })
+})
+
+# ---- the whole candidate is validated before it replaces the manifest -----------------
+
+stage_leftovers <- function(pkg) {
+  list.files(pkg, pattern = paste0("^\\Q", projectData.arrow:::stage_prefix, "\\E"), all.files = TRUE)
+}
+
+# Edits the manifest in place; `kept` is damaged and `gone` is stale, so pruning
+# would otherwise write a new manifest.
+invalid_retained_pkg <- function(edit, names = c("kept", "gone"), env = parent.frame()) {
+  pkg <- damaged_pkg(names, env = env)
+  unlink(res_dir(pkg, "gone"), recursive = TRUE)
+  path <- file.path(pkg, "inst/projectData/manifest.dcf")
+  writeLines(edit(readLines(path)), path)
+  pkg
+}
+
+expect_prune_refused <- function(pkg, diagnostic) {
+  before <- fingerprint(pkg)
+  bytes <- manifest_bytes(pkg)
+  err <- expect_error(
+    suppressWarnings(manifest_quiet(pkg, prune_stale = TRUE)),
+    class = "projectData.arrow_manifest_error"
+  )
+  expect_match(conditionMessage(err), diagnostic, fixed = TRUE)
+  expect_identical(manifest_bytes(pkg), bytes)
+  expect_equal(fingerprint(pkg), before)
+  expect_identical(stage_leftovers(pkg), character())
+  expect_true("Resource: gone" %in% manifest_text(pkg))
+  expect_damaged_intact(pkg)
+}
+
+test_that("pruning refuses a retained record whose Options repeat a key", {
+  pkg <- invalid_retained_pkg(function(txt) append(txt, "Options: x=1;x=2", after = match("Source: extdata/kept.pdarrow", txt)))
+  expect_prune_refused(pkg, "duplicate Options key(s) 'x'")
+})
+
+test_that("pruning refuses a retained record whose object name another record declares", {
+  pkg <- invalid_retained_pkg(function(txt) {
+    c(txt, "", "Resource: other", "Loader: other.pkg::loader", "Objects: kept")
+  })
+  # Valid without the retained record: `other` alone owns `kept`.
+  alone <- withr::local_tempfile(fileext = ".dcf")
+  writeLines(c("ManifestVersion: 1", "", "Resource: other", "Loader: other.pkg::loader", "Objects: kept"), alone)
+  expect_no_error(projectData::data_manifest_validate(alone, root = pkg))
+  expect_prune_refused(pkg, "kept")
+})
+
+test_that("a retained record is checked against the whole manifest, then kept verbatim", {
+  pkg <- invalid_retained_pkg(function(txt) {
+    c(txt, "", "Resource: other", "Loader: other.pkg::loader", "Objects: other_obj")
+  }, names = c("kept", "gone", "ok"))
+  seen <- register_custom_dataset()
+  before <- dcf_record_lines(manifest_text(pkg), "kept")
+  expect_warning(manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+  expect_identical(dcf_record_lines(manifest_text(pkg), "kept"), before)
+  expect_true("ok" %in% seen$resources)
+  expect_false("kept" %in% seen$resources)
 })

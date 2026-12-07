@@ -40,6 +40,7 @@ lock_name <- ".projectData.arrow-lock"
 stage_prefix <- ".projectData.arrow-stage-"
 journal_name <- "journal.tsv"
 journal_done_name <- "journal.done"
+restore_scratch_name <- "manifest.restore.scratch"
 journal_marker <- "projectData.arrow-journal"
 journal_version <- 2L
 manifest_rel <- "inst/projectData/manifest.dcf"
@@ -521,16 +522,21 @@ restore_manifest <- function(root, stage, op) {
     if (identical(have, file_md5(backup))) return(NULL)
   }
   dir.create(dirname(target), recursive = TRUE, showWarnings = FALSE)
-  # A name this attempt owns: the fixed "<manifest>.restore" can belong to someone else.
-  # It sits beside the target so the final rename stays on one filesystem.
-  repeat {
-    tmp <- tempfile(pattern = paste0(basename(target), ".restore-"), tmpdir = dirname(target))
-    if (!file.exists(tmp) && !is_symlink(tmp)) break
-  }
+  # The scratch copy lives at a fixed name inside this transaction's private
+  # stage, so a later process knows it owns the file whatever state a killed
+  # attempt left (nothing, a partial copy or a verified copy) and nothing is
+  # ever named by a pattern in the package's own directories. The stage is a
+  # directory of the package root, the same tree as the manifest, so the final
+  # rename is an in-place replacement; a rename that cannot be made (for
+  # example across a mount point) is reported and leaves the backup untouched.
+  tmp <- file.path(stage, restore_scratch_name)
+  unlink(tmp)
+  if (file.exists(tmp) || is_symlink(tmp)) return("could not clear an earlier scratch copy of the manifest")
   finished <- FALSE
   on.exit(if (!finished) unlink(tmp), add = TRUE)
   copied <- !fault_fails("manifest_restore_copy") &&
     isTRUE(file.copy(backup, tmp, overwrite = FALSE)) && identical(file_md5(tmp), file_md5(backup))
+  if (copied) fault_point("before_restore_rename")
   if (!copied || fault_fails("manifest_restore_rename") || !isTRUE(file.rename(tmp, target))) {
     return("could not copy the manifest backup back")
   }

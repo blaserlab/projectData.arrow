@@ -834,3 +834,62 @@ test_that("manifest restoration killed after the scratch copy is replayed by the
   expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
   expect_equal(leftovers(s$pkg), character())
 })
+
+# ---- manifest restoration killed between the verified copy and the rename ------------------
+
+dir_state <- function(dir) {
+  files <- list.files(dir, recursive = TRUE, all.files = TRUE, include.dirs = TRUE, no.. = TRUE)
+  stats::setNames(unname(tools::md5sum(file.path(dir, files))), files)
+}
+
+test_that("manifest restoration killed before the rename leaves nothing behind in inst/projectData", {
+  skip_if_not_installed("callr")
+  pkg <- saved_package()
+  dir <- file.path(pkg, "inst", "projectData")
+  manifest <- file.path(dir, "manifest.dcf")
+  sentinels <- c(file.path(dir, "manifest.dcf.restore"), file.path(dir, "manifest.dcf.restore-keep"))
+  writeLines("package author file one", sentinels[[1L]])
+  writeLines("package author file two", sentinels[[2L]])
+  original <- read_bytes(manifest)
+  sentinel_bytes <- lapply(sentinels, read_bytes)
+  baseline <- dir_state(dir)
+  baseline_pkg <- fingerprint(pkg)
+
+  kill_at(pkg, list(at = "before_commit"), function(pkg) {
+    suppressMessages(save_arrow_dataset(data.frame(x = 1:3), "newone", package_dir = pkg))
+  })
+  # The manifest was really replaced, so the checksum fast path cannot skip restoration.
+  expect_false(identical(read_bytes(manifest), original))
+
+  kill_at(pkg, list(at = "before_restore_rename"), function(pkg) suppressMessages(write_arrow_manifest(pkg)))
+  expect_false(identical(read_bytes(manifest), original))
+  stage <- file.path(pkg, leftovers(pkg))
+  expect_length(stage, 1L)
+  expect_true(file.exists(file.path(stage, projectData.arrow:::restore_scratch_name)))
+  expect_true(file.exists(file.path(stage, "backup", "manifest.dcf")))
+  # The abandoned copy is in the stage, not beside the manifest.
+  expect_setequal(names(dir_state(dir)), c(names(baseline), character()))
+
+  recover(pkg)
+  expect_identical(read_bytes(manifest), original)
+  for (i in 1:2) expect_identical(read_bytes(sentinels[[i]]), sentinel_bytes[[i]])
+  expect_equal(dir_state(dir), baseline)
+  expect_equal(leftovers(pkg), character())
+  expect_false(dir.exists(res_dir(pkg, "newone")))
+  expect_equal(fingerprint(pkg), baseline_pkg)
+
+  recover(pkg)
+  expect_equal(dir_state(dir), baseline)
+  expect_equal(fingerprint(pkg), baseline_pkg)
+  expect_equal(leftovers(pkg), character())
+})
+
+test_that("a stale partial scratch copy in the stage is replaced on retry", {
+  skip_if_not_installed("callr")
+  s <- interrupted_manifest_package()
+  stage <- file.path(s$pkg, leftovers(s$pkg))
+  writeLines("partial", file.path(stage, projectData.arrow:::restore_scratch_name))
+  recover(s$pkg)
+  expect_identical(read_bytes(s$manifest), s$original)
+  expect_equal(leftovers(s$pkg), character())
+})

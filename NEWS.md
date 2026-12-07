@@ -1,3 +1,24 @@
+# projectData.arrow 0.0.0.9005
+
+## Bug fixes
+
+* `write_arrow_manifest(prune_stale = TRUE)` now validates the complete
+  candidate manifest before it replaces the existing one. A retained record of a
+  damaged resource used to be copied in with only its resource ID checked, so a
+  manifest projectData rejects (for example duplicate `Options` keys, or an
+  object name also declared by another record) could be committed. Every record
+  now goes through projectData's reader, including rules that span records. The
+  only check waived for a retained record is its loader's validator, which needs
+  the damaged resource; its text is still kept verbatim.
+
+* Recovery no longer risks leaving a `manifest.dcf.restore-*` file in
+  `inst/projectData` when the recovering process is killed. The scratch copy of
+  the manifest backup is now made at a fixed name inside the interrupted save's
+  private staging directory, so the next writer identifies it as its own, redoes
+  the copy and deletes it with the stage. Nothing is cleaned up by file-name
+  pattern, so files of the package author are never touched. Staging
+  directories and packages are otherwise unchanged.
+
 # projectData.arrow 0.0.0.9004
 
 ## Bug fixes
