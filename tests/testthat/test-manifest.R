@@ -177,9 +177,76 @@ test_that("an unrelated save in a package with a stale record is refused and wri
   expect_false(dir.exists(res_dir(pkg, "fresh")))
   expect_equal(list.files(pkg, all.files = TRUE, pattern = "^\\.projectData\\.arrow-stage"), character())
 
-  # Overwriting the stale record's own resource repairs it.
+  # Saving over the stale record's own name is refused too; restoring or
+  # pruning is the way out.
+  expect_error(save_quiet(df, "a", package_dir = pkg), class = "projectData.arrow_stale_manifest")
+  expect_equal(fingerprint(pkg), before)
+  manifest_quiet(pkg, prune_stale = TRUE)
   expect_no_error(save_quiet(df, "a", package_dir = pkg))
   expect_no_error(save_quiet(df, "fresh", package_dir = pkg))
+})
+
+# A saved "psms" whose manifest record carries a hand-written Title.
+titled_psms <- function(env = parent.frame()) {
+  pkg <- new_pkg(env = env)
+  save_quiet(df, "psms", package_dir = pkg)
+  path <- file.path(pkg, "inst/projectData/manifest.dcf")
+  writeLines(c(readLines(path), "Title: Hand written title"), path)
+  pkg
+}
+
+test_that("saving over a same-name record whose payload is missing is refused for either overwrite", {
+  for (overwrite in c(FALSE, TRUE)) {
+    pkg <- titled_psms()
+    unlink(res_dir(pkg, "psms"), recursive = TRUE)
+    before <- fingerprint(pkg)
+    bytes <- manifest_bytes(pkg)
+    placeholder <- readBin(file.path(pkg, "data/psms.rda"), "raw", 1e6)
+    other <- data.frame(id = 1:2, peptide = c("ZZ", "YY"))
+    err <- expect_error(
+      save_quiet(other, "psms", package_dir = pkg, overwrite = overwrite),
+      class = "projectData.arrow_stale_manifest"
+    )
+    expect_match(conditionMessage(err), file.path("inst", "extdata", "psms.pdarrow"), fixed = TRUE)
+    expect_equal(manifest_bytes(pkg), bytes)
+    expect_equal(readBin(file.path(pkg, "data/psms.rda"), "raw", 1e6), placeholder)
+    expect_false(dir.exists(res_dir(pkg, "psms")))
+    expect_equal(fingerprint(pkg), before)
+    expect_equal(list.files(pkg, all.files = TRUE, pattern = "^\\.projectData\\.arrow-stage"), character())
+  }
+})
+
+test_that("saving over a same-name record whose placeholder is missing is refused for either overwrite", {
+  for (overwrite in c(FALSE, TRUE)) {
+    pkg <- titled_psms()
+    file.remove(file.path(pkg, "data/psms.rda"))
+    before <- fingerprint(pkg)
+    bytes <- manifest_bytes(pkg)
+    err <- expect_error(
+      save_quiet(data.frame(id = 1:2), "psms", package_dir = pkg, overwrite = overwrite),
+      class = "projectData.arrow_stale_manifest"
+    )
+    expect_match(conditionMessage(err), file.path("data", "psms.rda"), fixed = TRUE)
+    expect_true(dir.exists(res_dir(pkg, "psms")))
+    expect_false(file.exists(file.path(pkg, "data/psms.rda")))
+    expect_equal(manifest_bytes(pkg), bytes)
+    expect_equal(fingerprint(pkg), before)
+    expect_equal(list.files(pkg, all.files = TRUE, pattern = "^\\.projectData\\.arrow-stage"), character())
+  }
+})
+
+test_that("a healthy same-name resource still raises arrow_exists without overwrite", {
+  pkg <- titled_psms()
+  before <- fingerprint(pkg)
+  expect_error(save_quiet(data.frame(id = 1:2), "psms", package_dir = pkg), class = "projectData.arrow_exists")
+  expect_equal(fingerprint(pkg), before)
+})
+
+test_that("a healthy same-name resource can still be overwritten, keeping its Title", {
+  pkg <- titled_psms()
+  expect_no_error(save_quiet(data.frame(id = 1:2), "psms", package_dir = pkg, overwrite = TRUE))
+  expect_true("Title: Hand written title" %in% manifest_text(pkg))
+  expect_equal(nrow(collect_any(open_saved(pkg, "psms"))), 2L)
 })
 
 test_that("prune_stale deletes only stale records of this adapter and keeps the rest", {

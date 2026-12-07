@@ -170,18 +170,24 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
   if (identical(plan$kind, "files") && any(is_inside(plan$inp$files, dest))) {
     save_error("The input lies inside the resource being written ('", dest, "'); copy it elsewhere first.")
   }
-  target <- check_save_targets(root, name, overwrite, existing)
+  target <- check_save_targets(root, name, existing)
   check_write_destinations(root, vapply(c(target$resource, target$placeholders), rel_path, "", base = root,
                                         USE.NAMES = FALSE))
 
+  # Judge the manifest against what is on disk before the proposed resource is
+  # substituted into the plan; otherwise a stale record for `name` itself would
+  # look repaired by the very save that has not happened yet. This follows the
+  # ownership and destination refusals (absence is not ownership) and precedes
+  # the exists refusal, which only a healthy record may reach.
   found <- discover_owned_resources(root)
+  refuse_stale(plan_manifest(existing, found, root), root)
+  refuse_existing(name, target, overwrite)
   found <- rbind(
     found[found$resource != name, , drop = FALSE],
     data.frame(resource = name, status = "discovered", reason = NA_character_, access = plan$access,
                stringsAsFactors = FALSE)
   )
   manifest_plan <- plan_manifest(existing, found, root)
-  refuse_stale(manifest_plan, root)
   own <- manifest_plan$report[manifest_plan$report$resource == name & manifest_plan$report$status == "conflict", ]
   if (nrow(own)) {
     save_error("Cannot register '", name, "' in the manifest: ", own$detail, ". Nothing was written.",
@@ -316,8 +322,9 @@ write_arrow_manifest <- function(package_dir = ".", prune_stale = FALSE) {
 
 # ---- save helpers -------------------------------------------------------------
 
-# Establishes what may be replaced. Refuses before any write.
-check_save_targets <- function(root, name, overwrite, existing) {
+# Establishes what may be replaced and refuses what is foreign or unowned.
+# Whether an owned resource may be replaced is decided by `refuse_existing()`.
+check_save_targets <- function(root, name, existing) {
   dest <- file.path(root, "inst", "extdata", resource_dir_name(name))
   candidates <- data_candidates(root, name)
   placeholders <- character()
@@ -351,11 +358,17 @@ check_save_targets <- function(root, name, overwrite, existing) {
       class = "projectData.arrow_not_owned"
     )
   }
-  if (!overwrite) {
+  list(resource = dest, placeholders = placeholders, replaced = TRUE)
+}
+
+# An owned resource of this name is present. Raised only after the stale-record
+# check, so a record with missing files is reported as stale, not as existing.
+refuse_existing <- function(name, target, overwrite) {
+  if (target$replaced && !overwrite) {
     abort_pdarrow("Resource '", name, "' already exists; use `overwrite = TRUE` to replace it. Nothing was written.",
                   class = "projectData.arrow_exists")
   }
-  list(resource = dest, placeholders = placeholders, replaced = TRUE)
+  invisible()
 }
 
 # At least two independent pieces of evidence that this package wrote `dest`.
