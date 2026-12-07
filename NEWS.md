@@ -20,6 +20,15 @@
   exempt from validation, for that write only; healthy records are still
   validated by the registered loader.
 
+* Recovering an interrupted save no longer overwrites or deletes an unrelated
+  file named `inst/projectData/manifest.dcf.restore`. Restoring the manifest
+  from its verified backup used a fixed scratch path next to the manifest, so
+  any file already there was replaced and then consumed by the final rename.
+  The backup is now copied to a unique temporary file in the same directory,
+  checked against the recorded checksum and renamed into place. If the copy,
+  check or rename fails, only that temporary file is removed. The journal and
+  verified backup are kept, so the next writer can retry the recovery.
+
 # projectData.arrow 0.0.0.9002
 
 ## Manifest reconciliation
