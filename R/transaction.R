@@ -223,7 +223,11 @@ fault_point <- function(label) {
         stop(structure(class = c("interrupt", "condition"), list(message = "Injected interrupt", call = NULL)))
       },
       trace = {
-        cat(label, Sys.getpid(), "\n", file = fault$signal, append = TRUE)
+        # One binary append per line: cat() writes in pieces, which concurrent
+        # writers can interleave into blank or merged lines.
+        con <- file(fault$signal, open = "ab")
+        writeBin(charToRaw(paste0(label, " ", Sys.getpid(), " \n")), con)
+        close(con)
         Sys.sleep(fault$pause %||% 0)
       },
       abort_pdarrow("Injected fault at '", label, "'.", class = "projectData.arrow_injected_fault")
