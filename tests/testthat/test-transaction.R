@@ -893,3 +893,208 @@ test_that("a stale partial scratch copy in the stage is replaced on retry", {
   expect_identical(read_bytes(s$manifest), s$original)
   expect_equal(leftovers(s$pkg), character())
 })
+
+# ---- pruning the last manifest record across filesystems ----------------------------------
+
+# One stale Arrow record is the whole manifest, so a prune deletes the manifest
+# file. An author-owned file beside it keeps inst/projectData in existence.
+last_record_package <- function(env = parent.frame()) {
+  pkg <- new_pkg(env = env)
+  save_quiet(df, "only", package_dir = pkg)
+  unlink(res_dir(pkg, "only"), recursive = TRUE)
+  dir <- file.path(pkg, "inst", "projectData")
+  sentinel <- file.path(dir, "author-notes.txt")
+  writeLines("author file: not ours to touch", sentinel)
+  manifest <- file.path(dir, "manifest.dcf")
+  list(pkg = pkg, manifest = manifest, sentinel = sentinel, original = read_bytes(manifest),
+       sentinel_bytes = read_bytes(sentinel), state = fingerprint(pkg))
+}
+
+prune_last <- function(pkg) suppressMessages(write_arrow_manifest(pkg, prune_stale = TRUE))
+
+# Kills a pruning writer after it removed the only manifest and before it recorded
+# the commit.
+kill_prune_after_removal <- function(s) {
+  kill_at(s$pkg, list(at = "before_commit"), prune_last)
+  expect_false(file.exists(s$manifest))
+  stage <- file.path(s$pkg, leftovers(s$pkg))
+  expect_length(stage, 1L)
+  expect_true(file.exists(file.path(stage, "journal.tsv")))
+  stage
+}
+
+expect_untouched <- function(s) {
+  expect_identical(read_bytes(s$manifest), s$original)
+  expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
+  expect_equal(leftovers(s$pkg), character())
+  expect_equal(fingerprint(s$pkg), s$state)
+}
+
+# Recovery finishing is followed by the ordinary stale-record refusal, since the
+# restored manifest still lists a record whose files are missing.
+recover_last <- function(s) {
+  msgs <- capture_messages(expect_error(write_arrow_manifest(s$pkg), class = "projectData.arrow_stale_manifest"))
+  expect_match(msgs, "rolled back an interrupted save", all = FALSE)
+}
+
+test_that("pruning the last record refuses when the manifest cannot be moved into the stage, and loses nothing", {
+  # The fault makes the rename into the stage fail as it does across filesystems
+  # (EXDEV), so this runs on every platform.
+  s <- last_record_package()
+  withr::with_options(list(projectData.arrow.fault = list(at = "manifest_move_aside", mode = "fail")), {
+    expect_error(prune_last(s$pkg), "same\\s+filesystem")
+  })
+  expect_untouched(s)
+  # The next writer is not stranded in recovery.
+  expect_error(write_arrow_manifest(s$pkg), class = "projectData.arrow_stale_manifest")
+  expect_untouched(s)
+  # And once the rename works again, the prune goes through and keeps the author's file.
+  prune_last(s$pkg)
+  expect_false(file.exists(s$manifest))
+  expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
+  expect_equal(leftovers(s$pkg), character())
+})
+
+test_that("a writer killed after removing the last manifest is recovered by the next writer (single filesystem)", {
+  skip_if_not_installed("callr")
+  s <- last_record_package()
+  stage <- kill_prune_after_removal(s)
+  # The deletion was a rename into the stage, so the original is still there.
+  expect_identical(read_bytes(file.path(stage, projectData.arrow:::removed_manifest_name)), s$original)
+  expect_true(file.exists(file.path(stage, "backup", "manifest.dcf")))
+  recover_last(s)
+  expect_untouched(s)
+  expect_error(write_arrow_manifest(s$pkg), class = "projectData.arrow_stale_manifest")
+  expect_untouched(s)
+})
+
+test_that("a journal from 0.0.0.9006 left with the manifest absent keeps its backup and recovers by hand", {
+  skip_if_not_installed("callr")
+  s <- last_record_package()
+  stage <- kill_prune_after_removal(s)
+  # 0.0.0.9006 deleted the manifest outright, so no copy of it was in the stage.
+  file.remove(file.path(stage, projectData.arrow:::removed_manifest_name))
+  backup <- file.path(stage, "backup", "manifest.dcf")
+  # The restore rename fails as it does across filesystems; every writer fails the same way.
+  for (i in 1:2) {
+    withr::with_options(list(projectData.arrow.fault = list(at = "manifest_restore_rename", mode = "fail")), {
+      expect_error(write_arrow_manifest(s$pkg), class = "projectData.arrow_recovery_error")
+    })
+    expect_false(file.exists(s$manifest))
+    expect_identical(read_bytes(backup), s$original)
+    expect_true(file.exists(file.path(stage, "journal.tsv")))
+    expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
+  }
+  # By hand: copy the backup to the manifest path (a copy works across filesystems)...
+  expect_true(file.copy(backup, s$manifest))
+  expect_identical(read_bytes(s$manifest), s$original)
+  # ...and run any writer. It finds the manifest already matching its journal and cleans up.
+  recover_last(s)
+  expect_untouched(s)
+})
+
+# A real split layout: inst/projectData is a tmpfs mount inside an unprivileged
+# user and mount namespace (unshare -Urm), so no root access is needed. Linux only.
+split_fs_available <- function() {
+  if (Sys.info()[["sysname"]] != "Linux" || !nzchar(Sys.which("unshare")) || !nzchar(Sys.which("stat"))) return(FALSE)
+  probe <- processx::run("unshare", c("-Urm", "sh", "-c", "d=$(mktemp -d) && mount -t tmpfs tmpfs \"$d\""),
+                         error_on_status = FALSE)
+  identical(probe$status, 0L)
+}
+
+# Runs `body(pkg, ...)` in a fresh R process whose inst/projectData is on its own
+# filesystem, with the directory's contents carried over. Returns the body's value.
+in_split_fs <- function(pkg, body, args = list()) {
+  environment(body) <- globalenv()
+  dir <- withr::local_tempdir()
+  input <- file.path(dir, "in.rds")
+  output <- file.path(dir, "out.rds")
+  script <- file.path(dir, "run.R")
+  saveRDS(list(body = body, pkg = pkg, args = args), input)
+  writeLines(c(
+    "a <- commandArgs(TRUE)",
+    "src <- Sys.getenv('PDARROW_SRC')",
+    "if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)",
+    "x <- readRDS(a[1])",
+    "saveRDS(do.call(x$body, c(list(x$pkg), x$args)), a[2])"
+  ), script)
+  mount <- paste(
+    'd="$1/inst/projectData"; t=$(mktemp -d) || exit 98',
+    'cp -a "$d/." "$t/" || exit 98',
+    'mount -t tmpfs tmpfs "$d" || exit 99',
+    'cp -a "$t/." "$d/" || exit 98',
+    '[ "$(stat -c %d "$d")" != "$(stat -c %d "$1")" ] || exit 99',
+    'shift; exec "$@"',
+    sep = "; "
+  )
+  rscript <- file.path(R.home("bin"), "Rscript")
+  res <- processx::run(
+    "unshare", c("-Urm", "sh", "-c", mount, "sh", pkg, rscript, script, input, output),
+    env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep), child_env()),
+    error_on_status = FALSE
+  )
+  skip_if(res$status %in% c(98L, 99L), "could not set up a separate filesystem at inst/projectData on this runner")
+  if (res$status != 0L) fail(paste0("the split-filesystem child failed: ", res$stderr))
+  readRDS(output)
+}
+
+test_that("on a real split filesystem, pruning the last record is refused and loses nothing", {
+  skip_if_not_installed("callr")
+  skip_if_not_installed("processx")
+  skip_if_not(split_fs_available(), "unprivileged mount namespaces are not available here")
+  s <- last_record_package()
+  got <- in_split_fs(s$pkg, function(pkg) {
+    rb <- function(p) readBin(p, "raw", file.size(p))
+    manifest <- file.path(pkg, "inst", "projectData", "manifest.dcf")
+    sentinel <- file.path(pkg, "inst", "projectData", "author-notes.txt")
+    before <- list(manifest = rb(manifest), sentinel = rb(sentinel))
+    first <- tryCatch(suppressMessages(write_arrow_manifest(pkg, prune_stale = TRUE)), error = function(e) e)
+    second <- tryCatch(suppressMessages(write_arrow_manifest(pkg)), error = function(e) e)
+    list(
+      first_message = conditionMessage(first), second_class = class(second),
+      manifest_same = identical(rb(manifest), before$manifest), sentinel_same = identical(rb(sentinel), before$sentinel),
+      leftovers = setdiff(list.files(pkg, all.files = TRUE, no.. = TRUE, pattern = "^\\.projectData\\.arrow-"),
+                          ".projectData.arrow-lock")
+    )
+  })
+  expect_match(got$first_message, "same\\s+filesystem")
+  expect_true(got$manifest_same)
+  expect_true(got$sentinel_same)
+  expect_equal(got$leftovers, character())
+  expect_true("projectData.arrow_stale_manifest" %in% got$second_class)
+  expect_untouched(s)
+})
+
+test_that("on a real split filesystem, a 0.0.0.9006 journal with the manifest absent is recovered by copying the backup", {
+  skip_if_not_installed("callr")
+  skip_if_not_installed("processx")
+  skip_if_not(split_fs_available(), "unprivileged mount namespaces are not available here")
+  s <- last_record_package()
+  stage <- kill_prune_after_removal(s)
+  file.remove(file.path(stage, projectData.arrow:::removed_manifest_name))
+  got <- in_split_fs(s$pkg, function(pkg) {
+    rb <- function(p) readBin(p, "raw", file.size(p))
+    manifest <- file.path(pkg, "inst", "projectData", "manifest.dcf")
+    stage <- list.files(pkg, all.files = TRUE, full.names = TRUE, pattern = "^\\.projectData\\.arrow-stage-")
+    backup <- file.path(stage, "backup", "manifest.dcf")
+    original <- rb(backup)
+    attempt <- function() tryCatch(suppressMessages(write_arrow_manifest(pkg)), error = function(e) class(e))
+    first <- attempt()
+    second <- attempt()
+    kept <- list(absent = !file.exists(manifest), backup_same = identical(rb(backup), original),
+                 journal = file.exists(file.path(stage, "journal.tsv")))
+    copied <- file.copy(backup, manifest)
+    third <- attempt()
+    list(first = first, second = second, kept = kept, copied = copied, third = third,
+         restored = identical(rb(manifest), original),
+         leftovers = setdiff(list.files(pkg, all.files = TRUE, no.. = TRUE, pattern = "^\\.projectData\\.arrow-"),
+                             ".projectData.arrow-lock"))
+  })
+  expect_true("projectData.arrow_recovery_error" %in% got$first)
+  expect_true("projectData.arrow_recovery_error" %in% got$second)
+  expect_equal(got$kept, list(absent = TRUE, backup_same = TRUE, journal = TRUE))
+  expect_true(got$copied)
+  expect_true("projectData.arrow_stale_manifest" %in% got$third)
+  expect_true(got$restored)
+  expect_equal(got$leftovers, character())
+})

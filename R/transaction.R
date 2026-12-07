@@ -41,6 +41,7 @@ stage_prefix <- ".projectData.arrow-stage-"
 journal_name <- "journal.tsv"
 journal_done_name <- "journal.done"
 restore_scratch_name <- "manifest.restore.scratch"
+removed_manifest_name <- "manifest.removed"
 journal_marker <- "projectData.arrow-journal"
 journal_version <- 2L
 manifest_rel <- "inst/projectData/manifest.dcf"
@@ -719,7 +720,21 @@ commit_transaction <- function(root, stage, manifest, plan, place = list(), old 
         ensure_dir(dirname(manifest))
         move(candidate, manifest)
       } else if (file.exists(manifest)) {
-        if (!isTRUE(file.remove(manifest))) fail("Could not remove '", manifest, "'.")
+        # The manifest is renamed into the private stage, not deleted. A deleted
+        # file can only come back by copying its backup in, and that final rename
+        # fails when inst/projectData is on another filesystem than the stage, which
+        # would leave the manifest absent and every later writer failing the same
+        # way. A rename that cannot be made fails here, while the manifest is still
+        # in place, and the transaction rolls back with nothing lost. On one
+        # filesystem it is atomic, so recovery can always rename a copy back.
+        aside <- file.path(stage, removed_manifest_name)
+        if (file.exists(aside) || is_symlink(aside) || fault_fails("manifest_move_aside") ||
+            !move_path(manifest, aside)) {
+          fail("Could not remove '", manifest, "' recoverably: it could not be moved into the private staging ",
+               "directory '", stage, "'. Removing the last record needs inst/projectData to be on the same ",
+               "filesystem as the package root, so a mount point or separate volume at inst/projectData prevents it. ",
+               "The manifest and package were not changed.")
+        }
         if (!length(list.files(dirname(manifest), all.files = TRUE, no.. = TRUE))) {
           unlink(dirname(manifest), recursive = TRUE)
         }

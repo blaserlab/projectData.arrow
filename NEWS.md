@@ -15,6 +15,20 @@
   `projectData.arrow::waived` is never invoked or replaced. Each healthy
   record's validator now runs once per write instead of twice.
 
+* `write_arrow_manifest(prune_stale = TRUE)` no longer deletes the manifest
+  outright when it prunes the last record. The manifest is renamed into the
+  writer's private staging directory, so an interrupted prune can always be
+  rolled back. Before, a writer that died after the deletion and before the
+  commit marker left recovery renaming the restored copy back into
+  `inst/projectData`. That rename fails when `inst/projectData` is on another
+  filesystem than the package root (`EXDEV`), and it left the manifest absent
+  and every later writer failing the same way. On such a layout the prune is now
+  refused up front, with the manifest and package unchanged and an explanation.
+  If a 0.0.0.9006 journal was already left behind with the manifest absent, copy
+  `<stage>/backup/manifest.dcf` to `inst/projectData/manifest.dcf` and run any
+  writer to finish recovery.
+
+
 # projectData.arrow 0.0.0.9005
 
 ## Bug fixes
