@@ -517,12 +517,20 @@ restore_manifest <- function(root, stage, op) {
     if (identical(have, file_md5(backup))) return(NULL)
   }
   dir.create(dirname(target), recursive = TRUE, showWarnings = FALSE)
-  tmp <- paste0(target, ".restore")
-  if (!isTRUE(file.copy(backup, tmp, overwrite = TRUE)) || !identical(file_md5(tmp), file_md5(backup)) ||
-      !isTRUE(file.rename(tmp, target))) {
-    unlink(tmp)
+  # A name this attempt owns: the fixed "<manifest>.restore" can belong to someone else.
+  # It sits beside the target so the final rename stays on one filesystem.
+  repeat {
+    tmp <- tempfile(pattern = paste0(basename(target), ".restore-"), tmpdir = dirname(target))
+    if (!file.exists(tmp) && !is_symlink(tmp)) break
+  }
+  finished <- FALSE
+  on.exit(if (!finished) unlink(tmp), add = TRUE)
+  copied <- !fault_fails("manifest_restore_copy") &&
+    isTRUE(file.copy(backup, tmp, overwrite = FALSE)) && identical(file_md5(tmp), file_md5(backup))
+  if (!copied || fault_fails("manifest_restore_rename") || !isTRUE(file.rename(tmp, target))) {
     return("could not copy the manifest backup back")
   }
+  finished <- TRUE
   fault_point("after_restore_manifest")
   NULL
 }

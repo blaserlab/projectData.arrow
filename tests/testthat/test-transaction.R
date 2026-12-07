@@ -764,3 +764,73 @@ for (scenario in c("save", "manifest")) {
     expect_true("Resource: psms" %in% manifest_text(pkg))
   })
 }
+
+# ---- manifest restoration must not touch files it does not own ------------------------
+
+read_bytes <- function(path) readBin(path, "raw", file.size(path))
+
+# A saved package whose next save is killed after it replaced the manifest. A
+# sentinel sits where the old restore step used to write its scratch copy.
+interrupted_manifest_package <- function(env = parent.frame()) {
+  pkg <- saved_package(env = env)
+  manifest <- file.path(pkg, "inst", "projectData", "manifest.dcf")
+  sentinel <- paste0(manifest, ".restore")
+  writeLines("not a manifest: belongs to someone else", sentinel)
+  original <- read_bytes(manifest)
+  sentinel_bytes <- read_bytes(sentinel)
+  kill_at(pkg, list(at = "before_commit"), function(pkg) {
+    suppressMessages(save_arrow_dataset(data.frame(x = 1:3), "newone", package_dir = pkg))
+  })
+  # Otherwise the checksum fast path skips the restore code under test.
+  expect_false(identical(read_bytes(manifest), original))
+  list(pkg = pkg, manifest = manifest, sentinel = sentinel, original = original, sentinel_bytes = sentinel_bytes)
+}
+
+test_that("restoring the manifest leaves an unrelated file at the old scratch path alone", {
+  skip_if_not_installed("callr")
+  s <- interrupted_manifest_package()
+  recover(s$pkg)
+  expect_identical(read_bytes(s$manifest), s$original)
+  expect_true(file.exists(s$sentinel))
+  expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
+  expect_equal(leftovers(s$pkg), character())
+  expect_false(dir.exists(res_dir(s$pkg, "newone")))
+  # No scratch copy of ours is left beside the manifest.
+  expect_equal(sort(list.files(dirname(s$manifest), all.files = TRUE, no.. = TRUE)),
+               c("manifest.dcf", "manifest.dcf.restore"))
+})
+
+test_that("a failed manifest restore removes only its own scratch file and keeps the journal and backup", {
+  skip_if_not_installed("callr")
+  for (stepping in c("manifest_restore_copy", "manifest_restore_rename")) {
+    s <- interrupted_manifest_package()
+    withr::with_options(list(projectData.arrow.fault = list(at = stepping, mode = "fail")), {
+      expect_error(recover(s$pkg), class = "projectData.arrow_recovery_error")
+    })
+    # Other undo steps still run; only the scratch file of the failed attempt must be gone.
+    expect_equal(sort(list.files(dirname(s$manifest), all.files = TRUE, no.. = TRUE)),
+                 c("manifest.dcf", "manifest.dcf.restore"), label = stepping)
+    expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
+    stage <- file.path(s$pkg, leftovers(s$pkg))
+    expect_length(stage, 1L)
+    expect_true(file.exists(file.path(stage, "journal.tsv")))
+    expect_true(file.exists(file.path(stage, "backup", "manifest.dcf")))
+    # A later writer finishes the job.
+    recover(s$pkg)
+    expect_identical(read_bytes(s$manifest), s$original)
+    expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
+    expect_equal(leftovers(s$pkg), character())
+  }
+})
+
+test_that("manifest restoration killed after the scratch copy is replayed by the next writer", {
+  skip_if_not_installed("callr")
+  s <- interrupted_manifest_package()
+  kill_at(s$pkg, list(at = "after_restore_manifest"), function(pkg) suppressMessages(write_arrow_manifest(pkg)))
+  expect_identical(read_bytes(s$manifest), s$original)
+  recover(s$pkg)
+  recover(s$pkg)
+  expect_identical(read_bytes(s$manifest), s$original)
+  expect_identical(read_bytes(s$sentinel), s$sentinel_bytes)
+  expect_equal(leftovers(s$pkg), character())
+})
