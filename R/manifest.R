@@ -307,43 +307,77 @@ plan_changes <- function(plan) any(plan$report$status %in% changed_statuses)
 
 # ---- writing -----------------------------------------------------------------------
 
-# `tolerate` names damaged resources whose records are kept: their validation is
-# waived for this write only, since the record is preserved as found.
-with_loaders_registered <- function(expr, tolerate = character()) {
-  loaders <- projectData_loaders()
+# Runs `expr` with this adapter's loaders available to projectData's writer.
+# Declarations the caller already registered are used as they are: their
+# callbacks and closure state cannot be reconstructed from the public registry, so
+# they are never replaced. Only missing loaders are added, and removed again on
+# exit. Cleanup is armed before the first registry change, and an id is noted
+# before its addition is attempted so an interrupt cannot strand a registration.
+with_loaders_registered <- function(expr) {
+  declared <- projectData_loaders()
   have <- projectData::data_loaders()$id
-  loaders <- lapply(loaders, function(l) {
-    if (!length(tolerate)) return(l)
-    check <- l$validate
-    l$validate <- function(descriptor, root, context) {
-      if (descriptor$resource %in% tolerate) TRUE else check(descriptor, root, context)
-    }
-    l
-  })
-  for (l in loaders) projectData::data_loader_add(l, replace = l$id %in% have)
+  touched <- character()
   on.exit({
-    for (l in loaders) {
-      if (l$id %in% have) {
-        try(projectData::data_loader_add(projectData_loaders()[[match(l$id, loader_ids)]], replace = TRUE), silent = TRUE)
-      } else {
-        try(projectData::data_loader_remove(l$id), silent = TRUE)
-      }
-    }
+    now <- projectData::data_loaders()$id
+    for (id in intersect(touched, now)) try(projectData::data_loader_remove(id), silent = TRUE)
   }, add = TRUE)
+  for (l in declared[!vapply(declared, function(l) l$id, "") %in% have]) {
+    touched <- c(touched, l$id)
+    projectData::data_loader_add(l)
+  }
   expr
+}
+
+# Splits manifest lines into records at blank lines, named by Resource.
+manifest_records <- function(lines) {
+  group <- cumsum(!nzchar(lines))
+  blocks <- split(lines[nzchar(lines)], group[nzchar(lines)])
+  ids <- vapply(blocks, function(b) {
+    r <- grep("^Resource: ", b, value = TRUE)
+    if (length(r)) sub("^Resource: ", "", r[[1L]]) else NA_character_
+  }, "")
+  stats::setNames(blocks, ids)
 }
 
 # Writes `descriptors` to `file` (not necessarily the manifest) with projectData's
 # validated writer, which also reads the text back to confirm it round-trips.
-write_manifest_candidate <- function(descriptors, file, root, tolerate = character()) {
-  tryCatch(
+#
+# `tolerate` names damaged resources whose records are kept as found in
+# `existing`. Their validation is waived for this write only, without touching the
+# registry: the writer validates the other records with whatever loader is
+# registered, and the kept records are carried over verbatim from `existing`.
+write_manifest_candidate <- function(descriptors, file, root, tolerate = character(), existing = NULL) {
+  write_validated <- function(d, to) {
     with_loaders_registered(
       withCallingHandlers(
-        projectData::data_manifest_write(descriptors, file, root = root, overwrite = TRUE),
+        projectData::data_manifest_write(d, to, root = root, overwrite = TRUE),
         projectData_validation_skipped = function(m) invokeRestart("muffleMessage")
-      ),
-      tolerate = tolerate
-    ),
+      )
+    )
+  }
+  tryCatch({
+    ids <- vapply(descriptors, function(d) d$resource, "")
+    kept <- ids %in% tolerate
+    if (!any(kept)) {
+      write_validated(descriptors, file)
+    } else {
+      scratch <- tempfile("healthy-", tmpdir = dirname(file), fileext = ".dcf")
+      on.exit(unlink(scratch), add = TRUE)
+      healthy <- if (any(!kept)) {
+        write_validated(descriptors[!kept], scratch)
+        manifest_records(readLines(scratch))
+      }
+      old <- manifest_records(if (!is.null(existing) && file.exists(existing)) readLines(existing))
+      missing <- setdiff(ids[kept], names(old))
+      if (length(missing)) {
+        stop("kept record(s) ", paste0("'", missing, "'", collapse = ", "), " not found in the existing manifest")
+      }
+      records <- c(healthy, old)[ids]
+      writeLines(c("ManifestVersion: 1", unlist(lapply(records, function(r) c("", r)), use.names = FALSE)), file)
+      back <- vapply(read_existing_manifest(file), function(d) d$resource, "")
+      if (!identical(back, ids)) stop("the assembled manifest does not reproduce the planned records")
+    }
+  },
     error = function(e) {
       manifest_error(
         "The resulting manifest is not valid, so the manifest was not modified:\n", conditionMessage(e),

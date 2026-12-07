@@ -695,7 +695,8 @@ commit_transaction <- function(root, stage, manifest, plan, place = list(), old 
     if (descriptors_changed) {
       if (length(plan$descriptors)) {
         candidate <- file.path(stage, "manifest.candidate.dcf")
-        write_manifest_candidate(plan$descriptors, candidate, root, tolerate = plan$damaged)
+        write_manifest_candidate(plan$descriptors, candidate, root, tolerate = plan$damaged,
+                                 existing = manifest)
         fault_point("after_candidate")
         ensure_dir(dirname(manifest))
         move(candidate, manifest)

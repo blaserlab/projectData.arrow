@@ -412,3 +412,104 @@ test_that("pruning removes a genuinely missing resource but keeps the damaged on
   expect_true("Resource: kept" %in% txt)
   expect_damaged_intact(pkg)
 })
+
+# ---- caller-registered loaders survive manifest writes ----------------------------
+
+# Registers a custom projectData.arrow::dataset loader that records every validated
+# resource, can be told to fail, and otherwise delegates to the normal validator.
+# projectData.arrow::table is left unregistered. Both are removed when `env` ends.
+register_custom_dataset <- function(env = parent.frame()) {
+  ids <- projectData.arrow:::loader_ids
+  skip_if(any(ids %in% projectData::data_loaders()$id), "an Arrow loader is already registered")
+  normal <- projectData_loaders()[[1L]]
+  seen <- new.env()
+  seen$resources <- character()
+  seen$fail <- FALSE
+  loader <- projectData::data_loader(
+    id = ids[["dataset"]], open = normal$open, discover = normal$discover,
+    validate = function(descriptor, root, context) {
+      seen$resources <- c(seen$resources, descriptor$resource)
+      if (seen$fail) return("forced validation failure")
+      normal$validate(descriptor, root, context)
+    },
+    storage = "disk-backed", needs_work_dir = FALSE
+  )
+  projectData::data_loader_add(loader)
+  withr::defer(for (id in intersect(ids, projectData::data_loaders()$id)) projectData::data_loader_remove(id), envir = env)
+  seen
+}
+
+# A new validation call on a healthy package, to show the custom validator still runs.
+expect_custom_validator_still_runs <- function(seen) {
+  healthy <- new_pkg()
+  save_quiet(df, "probe", package_dir = healthy)
+  seen$resources <- character()
+  projectData::data_manifest_validate(file.path(healthy, "inst/projectData/manifest.dcf"), root = healthy)
+  expect_equal(seen$resources, "probe")
+}
+
+expect_registry_restored <- function(seen) {
+  ids <- projectData::data_loaders()$id
+  expect_true("projectData.arrow::dataset" %in% ids)
+  expect_false("projectData.arrow::table" %in% ids)
+  expect_custom_validator_still_runs(seen)
+}
+
+test_that("a successful write uses the caller's validator and leaves the registry as found", {
+  pkg <- new_pkg()
+  save_quiet(df, "a", package_dir = pkg)
+  seen <- register_custom_dataset()
+  res <- save_quiet(df, "b", package_dir = pkg)
+  expect_equal(res$manifest_status, "added")
+  expect_setequal(seen$resources, c("a", "b"))
+  expect_registry_restored(seen)
+
+  # The table loader is absent, so it is added only for the write.
+  seen$resources <- character()
+  save_quiet(arrow::as_arrow_table(df), "tbl", package_dir = pkg, access = "table")
+  expect_setequal(seen$resources, c("a", "b"))
+  expect_true("Loader: projectData.arrow::table" %in% manifest_text(pkg))
+  expect_registry_restored(seen)
+})
+
+test_that("a write that fails after validation starts leaves the registry as found", {
+  pkg <- new_pkg()
+  save_quiet(df, "a", package_dir = pkg)
+  seen <- register_custom_dataset()
+  seen$fail <- TRUE
+  before <- fingerprint(pkg)
+  expect_error(save_quiet(df, "b", package_dir = pkg), class = "projectData.arrow_manifest_error")
+  expect_true(length(seen$resources) > 0L)
+  expect_equal(fingerprint(pkg), before)
+  seen$fail <- FALSE
+  expect_registry_restored(seen)
+})
+
+test_that("mixed pruning waives only the kept record and still validates healthy ones", {
+  pkg <- damaged_pkg(c("kept", "gone", "ok"))
+  unlink(res_dir(pkg, "gone"), recursive = TRUE)
+  record <- function() {
+    txt <- manifest_text(pkg)
+    start <- which(txt == "Resource: kept")
+    txt[start:(start + which(txt[start:length(txt)] == "")[1L] - 2L)]
+  }
+  kept_before <- record()
+  seen <- register_custom_dataset()
+  expect_warning(res <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+  expect_equal(res$status[res$resource == "gone"], "removed")
+  expect_equal(res$status[res$resource == "kept"], "skipped")
+  expect_true("ok" %in% seen$resources)
+  expect_false("kept" %in% seen$resources)
+  expect_identical(record(), kept_before)
+  expect_false("Resource: gone" %in% manifest_text(pkg))
+  expect_damaged_intact(pkg)
+  expect_registry_restored(seen)
+
+  # The waiver was local to that write: the damaged record is validated again.
+  seen$resources <- character()
+  expect_error(
+    projectData::data_manifest_validate(file.path(pkg, "inst/projectData/manifest.dcf"), root = pkg),
+    "kept"
+  )
+  expect_true("kept" %in% seen$resources)
+})

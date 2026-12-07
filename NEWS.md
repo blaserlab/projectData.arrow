@@ -8,6 +8,18 @@
   raised at `save` instead of at the first query that scans it. Behaviour now
   matches the documented first-block validation on every platform.
 
+* Authoring no longer replaces a loader the caller has registered. Writing the
+  manifest used to re-register this package's default
+  `projectData.arrow::dataset` and `projectData.arrow::table` declarations over
+  any existing ones and then "restore" the defaults, so a custom validator was
+  skipped during the write and lost afterwards. Ordinary writes now use the
+  caller's declarations as registered and temporarily add only the Arrow loaders
+  that are missing, removing them again on exit, including after an error or
+  interrupt. When `write_arrow_manifest(prune_stale = TRUE)` keeps the record of
+  a damaged resource, that record is carried over unchanged and is the only one
+  exempt from validation, for that write only; healthy records are still
+  validated by the registered loader.
+
 # projectData.arrow 0.0.0.9002
 
 ## Manifest reconciliation
