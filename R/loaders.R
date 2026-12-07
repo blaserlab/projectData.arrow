@@ -63,7 +63,10 @@ discover_descriptors <- function(root, mode) {
   if (length(found)) found else NULL
 }
 
-validate_descriptor <- function(descriptor, root, mode) {
+# The rules relating Resource, Source and Objects. They need only the manifest
+# record, so pruning applies them to a retained damaged record too. Returns TRUE
+# or the first problem.
+check_descriptor_fields <- function(descriptor) {
   name <- resource_name_from_source(descriptor$source)
   if (is.na(name)) {
     return("Source must be extdata/<name>.pdarrow, a plain relative path")
@@ -74,6 +77,13 @@ validate_descriptor <- function(descriptor, root, mode) {
   if (!identical(descriptor$resource, name)) {
     return(paste0("Resource must be '", name, "' to match its Source"))
   }
+  TRUE
+}
+
+validate_descriptor <- function(descriptor, root, mode) {
+  verdict <- check_descriptor_fields(descriptor)
+  if (!isTRUE(verdict)) return(verdict)
+  name <- resource_name_from_source(descriptor$source)
   verdict <- check_resource(file.path(root, descriptor$source), name, mode)
   if (isTRUE(verdict)) TRUE else paste0("resource '", name, "': ", verdict)
 }

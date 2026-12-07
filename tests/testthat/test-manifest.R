@@ -678,3 +678,66 @@ test_that("a retained record is checked against the whole manifest, then kept ve
   expect_true("ok" %in% seen$resources)
   expect_false("kept" %in% seen$resources)
 })
+
+# ---- a retained record keeps the Resource/Source/Objects rules ------------------------
+
+# Rewrites the Objects field of the `kept` record to `alias`.
+alias_objects <- function(txt) {
+  start <- match("Resource: kept", txt)
+  at <- start + grep("^Objects:", txt[start:length(txt)])[[1L]] - 1L
+  txt[at] <- "Objects: alias"
+  txt
+}
+
+test_that("pruning refuses a retained record whose Objects differ from its resource", {
+  pkg <- invalid_retained_pkg(alias_objects, names = c("kept", "gone", "ok"))
+  seen <- register_custom_dataset()
+  err <- expect_error(
+    suppressWarnings(manifest_quiet(pkg, prune_stale = TRUE)),
+    class = "projectData.arrow_manifest_error"
+  )
+  expect_match(conditionMessage(err), "resource 'kept': Objects must be exactly 'kept'", fixed = TRUE)
+  expect_true("Objects: alias" %in% manifest_text(pkg))
+  expect_prune_refused(pkg, "Objects must be exactly 'kept'")
+})
+
+test_that("check_descriptor_fields applies the Source and Resource rules", {
+  ok <- list(resource = "a", source = "extdata/a.pdarrow", objects = "a")
+  expect_true(check_descriptor_fields(ok))
+  expect_match(check_descriptor_fields(modifyList(ok, list(source = "../a.pdarrow"))), "Source must be")
+  expect_match(check_descriptor_fields(modifyList(ok, list(resource = "b"))), "Resource must be 'a'")
+  expect_match(check_descriptor_fields(modifyList(ok, list(objects = c("a", "b")))), "Objects must be exactly 'a'")
+})
+
+test_that("mixed pruning runs each healthy validator once and never touches a caller's waiver id", {
+  pkg <- invalid_retained_pkg(identity, names = c("kept", "gone", "ok"))
+  seen <- register_custom_dataset()
+  sentinel_calls <- 0L
+  sentinel <- projectData::data_loader(
+    id = "projectData.arrow::waived", open = function(descriptor, paths, context) list(),
+    validate = function(descriptor, root, context) {
+      sentinel_calls <<- sentinel_calls + 1L
+      TRUE
+    },
+    storage = "memory", needs_work_dir = FALSE
+  )
+  projectData::data_loader_add(sentinel)
+  withr::defer(try(projectData::data_loader_remove("projectData.arrow::waived"), silent = TRUE))
+  registered <- projectData::data_loaders()
+  before <- dcf_record_lines(manifest_text(pkg), "kept")
+
+  expect_warning(res <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+  expect_equal(res$status[res$resource == "gone"], "removed")
+  expect_equal(res$status[res$resource == "kept"], "skipped")
+  expect_identical(seen$resources, "ok")
+  expect_identical(sentinel_calls, 0L)
+  expect_identical(projectData::data_loaders(), registered)
+  expect_identical(dcf_record_lines(manifest_text(pkg), "kept"), before)
+  expect_false("Resource: gone" %in% manifest_text(pkg))
+
+  first <- manifest_bytes(pkg)
+  expect_warning(res2 <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+  expect_false(attr(res2, "written"))
+  expect_identical(manifest_bytes(pkg), first)
+  expect_identical(sentinel_calls, 0L)
+})

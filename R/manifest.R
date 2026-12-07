@@ -346,18 +346,27 @@ manifest_records <- function(lines) {
   stats::setNames(blocks, ids)
 }
 
-# Id of no registered loader, so projectData skips only the loader's own validator.
-waived_loader <- "projectData.arrow::waived"
+# An id that no registered loader has, so projectData skips only the loader's own
+# validator. Chosen against the live registry: a caller may have registered any
+# fixed id, and its callback must never be invoked or replaced by the waiver.
+unregistered_loader_id <- function() {
+  taken <- projectData::data_loaders()$id
+  repeat {
+    # tempfile() names do not touch the caller's random number stream.
+    id <- paste0("projectData.arrow::", basename(tempfile("waived-")))
+    if (!id %in% taken) return(id)
+  }
+}
 
 # Replaces the Loader field of a record's lines, with its continuation lines.
-waive_loader <- function(lines) {
+waive_loader <- function(lines, id) {
   start <- grep("^Loader:", lines)
   if (!length(start)) return(lines)
   drop <- start[[1L]]
   while (drop[length(drop)] < length(lines) && grepl("^[[:blank:]]", lines[drop[length(drop)] + 1L])) {
     drop <- c(drop, drop[length(drop)] + 1L)
   }
-  c(lines[seq_len(start[[1L]] - 1L)], paste0("Loader: ", waived_loader),
+  c(lines[seq_len(start[[1L]] - 1L)], paste0("Loader: ", id),
     lines[seq_along(lines) > drop[length(drop)]])
 }
 
@@ -399,18 +408,24 @@ write_manifest_candidate <- function(descriptors, file, root, tolerate = charact
       writeLines(assemble(records), file)
       # Validate the whole candidate with projectData's own reader, which applies
       # the metadata rules to every record and the rules that span records (unique
-      # resources and object names). The kept records go through it too, except
-      # that their Loader is replaced by an unregistered id in a scratch copy, so
-      # the one check that needs the damaged resource (the loader's validator) is
-      # the only thing skipped. The candidate itself keeps the original text.
-      waived <- records
-      waived[kept] <- lapply(waived[kept], waive_loader)
+      # resources and object names). Loader validators already ran once, in the
+      # writer above, for the healthy records, and cannot run for the damaged
+      # ones. So in a scratch copy every Loader is replaced by an id no loader has,
+      # and the candidate itself keeps the original text. What a kept record's
+      # validator would check from the manifest alone is then checked here.
+      waive_id <- unregistered_loader_id()
+      waived <- lapply(records, waive_loader, id = waive_id)
       checked <- tempfile("waived-", tmpdir = dirname(file), fileext = ".dcf")
       on.exit(unlink(checked), add = TRUE)
       writeLines(assemble(waived), checked)
-      back <- with_loaders_registered(
-        projectData::data_manifest_validate(checked, root = root)
+      back <- withCallingHandlers(
+        projectData::data_manifest_validate(checked, root = root),
+        projectData_validation_skipped = function(m) invokeRestart("muffleMessage")
       )
+      for (d in back[kept]) {
+        verdict <- check_descriptor_fields(d)
+        if (!isTRUE(verdict)) stop("resource '", d$resource, "': ", verdict, call. = FALSE)
+      }
       if (!identical(vapply(back, function(d) d$resource, ""), ids)) {
         stop("the assembled manifest does not reproduce the planned records")
       }

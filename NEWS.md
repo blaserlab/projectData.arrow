@@ -1,3 +1,20 @@
+# projectData.arrow 0.0.0.9006
+
+## Bug fixes
+
+* `write_arrow_manifest(prune_stale = TRUE)` now applies to a retained damaged
+  record the Resource, Source and Objects rules that need only the manifest
+  (the same `check_descriptor_fields()` used by the loader's validator). A
+  record whose `Objects` differ from its resource name used to be kept while a
+  stale record was pruned, leaving a manifest the loader rejects. Pruning is now
+  refused before anything changes. Only the check that reads the damaged files is
+  skipped.
+
+* The scratch copy used to validate a mixed-pruning candidate no longer relies on
+  a fixed unregistered loader id, so a callback a caller registered as
+  `projectData.arrow::waived` is never invoked or replaced. Each healthy
+  record's validator now runs once per write instead of twice.
+
 # projectData.arrow 0.0.0.9005
 
 ## Bug fixes
