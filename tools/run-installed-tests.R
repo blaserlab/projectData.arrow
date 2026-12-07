@@ -35,7 +35,11 @@ allowed_skips <- c(
   "set PROJECTDATA_ARROW_MASSIVEKB_TSV",
   "file symbolic links on Windows need Developer Mode",
   # Dangling links cannot be created portably on Windows (skip_on_os)
-  "dangling links on a destination path are refused and named -- Reason: On Windows"
+  "dangling links on a destination path are refused and named -- Reason: On Windows",
+  # The real split-filesystem tests need an unprivileged mount namespace: Linux
+  # with user namespaces enabled. macOS, Windows and hardened Linux runners lack it;
+  # the fault-injected refusal and recovery tests cover them.
+  "unprivileged mount namespaces are not available here"
 )
 
 res <- testthat::test_dir(
