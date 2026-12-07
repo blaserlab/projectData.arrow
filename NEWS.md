@@ -27,6 +27,7 @@
   If a 0.0.0.9006 journal was already left behind with the manifest absent, copy
   `<stage>/backup/manifest.dcf` to `inst/projectData/manifest.dcf` and run any
   writer to finish recovery.
+  
 
 
 # projectData.arrow 0.0.0.9005
