@@ -550,3 +550,67 @@ test_that("mixed pruning waives only the kept record and still validates healthy
   )
   expect_true("kept" %in% seen$resources)
 })
+
+# ---- hand-edited DCF formatting survives pruning ----------------------------------
+
+# Lines of the record whose Resource is `id`, found with DCF rules: records end at
+# blank or whitespace-only lines and Resource is whatever read.dcf() parses.
+dcf_record_lines <- function(txt, id) {
+  blocks <- split(txt, cumsum(grepl("^[[:blank:]]*$", txt)))
+  blocks <- lapply(blocks, function(b) b[!grepl("^[[:blank:]]*$", b)])
+  hit <- vapply(blocks, function(b) {
+    if (!length(b)) return(FALSE)
+    con <- textConnection(b)
+    on.exit(close(con))
+    r <- read.dcf(con, fields = "Resource")[1L, "Resource"]
+    identical(unname(r), id)
+  }, NA)
+  stopifnot(sum(hit) == 1L)
+  unname(blocks[[which(hit)]])
+}
+
+test_that("the DCF record helper finds records with nonstandard spacing", {
+  txt <- c("ManifestVersion: 1", " \t", "Resource:  a", "Title: x", "  more", "", "Resource:\tb", "Loader: y")
+  expect_equal(dcf_record_lines(txt, "a"), c("Resource:  a", "Title: x", "  more"))
+  expect_equal(dcf_record_lines(txt, "b"), c("Resource:\tb", "Loader: y"))
+})
+
+prune_variations <- local({
+  variations <- list(
+    two_spaces = function(txt) sub("^Resource: ", "Resource:  ", txt),
+    tab = function(txt) sub("^Resource: ", "Resource:\t", txt),
+    whitespace_separator = function(txt) {
+      at <- which(txt == "Resource: gone")
+      txt[at - 1L] <- " \t "
+      txt
+    }
+  )
+  variations
+})
+
+for (case in names(prune_variations)) local({
+  case <- case
+  test_that(paste("pruning preserves a retained record in a hand-edited manifest:", case), {
+    pkg <- damaged_pkg(c("kept", "gone"))
+    unlink(res_dir(pkg, "gone"), recursive = TRUE)
+    path <- file.path(pkg, "inst/projectData/manifest.dcf")
+    writeLines(prune_variations[[case]](readLines(path)), path)
+
+    parsed <- read.dcf(path)
+    expect_setequal(stats::na.omit(parsed[, "Resource"]), c("kept", "gone"))
+    input <- dcf_record_lines(manifest_text(pkg), "kept")
+    expect_true("Title: Hand written title" %in% input, info = case)
+
+    expect_warning(res <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+    expect_equal(res$status[res$resource == "gone"], "removed", info = case)
+    expect_equal(res$status[res$resource == "kept"], "skipped", info = case)
+    expect_true(attr(res, "written"), info = case)
+    expect_equal(stats::na.omit(read.dcf(path)[, "Resource"]), "kept", ignore_attr = TRUE, info = case)
+    expect_identical(dcf_record_lines(manifest_text(pkg), "kept"), input)
+
+    first <- manifest_bytes(pkg)
+    expect_warning(res2 <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
+    expect_false(attr(res2, "written"), info = case)
+    expect_identical(manifest_bytes(pkg), first)
+  })
+})

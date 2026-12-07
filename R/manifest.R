@@ -331,13 +331,17 @@ with_loaders_registered <- function(expr) {
   expr
 }
 
-# Splits manifest lines into records at blank lines, named by Resource.
+# Splits manifest lines into records, named by Resource. Following DCF, records are
+# separated by empty or whitespace-only lines, and each record's Resource is what
+# read.dcf() parses from it. The record's own lines are kept verbatim.
 manifest_records <- function(lines) {
-  group <- cumsum(!nzchar(lines))
-  blocks <- split(lines[nzchar(lines)], group[nzchar(lines)])
+  blank <- grepl("^[[:blank:]]*$", lines)
+  blocks <- unname(split(lines[!blank], cumsum(blank)[!blank]))
   ids <- vapply(blocks, function(b) {
-    r <- grep("^Resource: ", b, value = TRUE)
-    if (length(r)) sub("^Resource: ", "", r[[1L]]) else NA_character_
+    con <- textConnection(b)
+    on.exit(close(con))
+    id <- tryCatch(read.dcf(con, fields = "Resource")[1L, "Resource"], error = function(e) NA_character_)
+    unname(id)
   }, "")
   stats::setNames(blocks, ids)
 }
