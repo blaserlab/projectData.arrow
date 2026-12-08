@@ -358,18 +358,6 @@ unregistered_loader_id <- function() {
   }
 }
 
-# Replaces the Loader field of a record's lines, with its continuation lines.
-waive_loader <- function(lines, id) {
-  start <- grep("^Loader:", lines)
-  if (!length(start)) return(lines)
-  drop <- start[[1L]]
-  while (drop[length(drop)] < length(lines) && grepl("^[[:blank:]]", lines[drop[length(drop)] + 1L])) {
-    drop <- c(drop, drop[length(drop)] + 1L)
-  }
-  c(lines[seq_len(start[[1L]] - 1L)], paste0("Loader: ", id),
-    lines[seq_along(lines) > drop[length(drop)]])
-}
-
 # Writes `descriptors` to `file` (not necessarily the manifest) with projectData's
 # validated writer, which also reads the text back to confirm it round-trips.
 #
@@ -410,11 +398,12 @@ write_manifest_candidate <- function(descriptors, file, root, tolerate = charact
       # the metadata rules to every record and the rules that span records (unique
       # resources and object names). Loader validators already ran once, in the
       # writer above, for the healthy records, and cannot run for the damaged
-      # ones. So in a scratch copy every Loader is replaced by an id no loader has,
-      # and the candidate itself keeps the original text. What a kept record's
-      # validator would check from the manifest alone is then checked here.
-      waive_id <- unregistered_loader_id()
-      waived <- lapply(records, waive_loader, id = waive_id)
+      # ones. read.dcf() takes the last occurrence of a repeated field, so the
+      # scratch copy appends a Loader no loader has to every record, while the
+      # candidate keeps the original lines. What a kept record's validator would
+      # check from the manifest alone is then checked here.
+      waiver <- paste0("Loader: ", unregistered_loader_id())
+      waived <- lapply(records, c, waiver)
       checked <- tempfile("waived-", tmpdir = dirname(file), fileext = ".dcf")
       on.exit(unlink(checked), add = TRUE)
       writeLines(assemble(waived), checked)

@@ -538,8 +538,15 @@ restore_manifest <- function(root, stage, op) {
   copied <- !fault_fails("manifest_restore_copy") &&
     isTRUE(file.copy(backup, tmp, overwrite = FALSE)) && identical(file_md5(tmp), file_md5(backup))
   if (copied) fault_point("before_restore_rename")
-  if (!copied || fault_fails("manifest_restore_rename") || !isTRUE(file.rename(tmp, target))) {
-    return("could not copy the manifest backup back")
+  if (!copied) return("could not copy the manifest backup back")
+  if (fault_fails("manifest_restore_rename") || !isTRUE(file.rename(tmp, target))) {
+    # Only a verified backup of a manifest that is now absent can be restored by hand.
+    if (!is.na(op$original) && !file.exists(target) && !is_symlink(target)) {
+      return(paste0("the manifest is missing. Copy the verified backup '", backup, "' to '", target,
+                    "', keep the staging directory, and rerun write_arrow_manifest() on the package. ",
+                    "The writer will verify the restored manifest and finish recovery"))
+    }
+    return("could not rename the verified manifest copy into place")
   }
   finished <- TRUE
   fault_point("after_restore_manifest")
@@ -644,11 +651,11 @@ recover_interrupted <- function(root) {
   }
   if (length(failures)) {
     abort_pdarrow(
-      "An interrupted projectData.arrow save in '", root, "' could not be recovered. The journal and any ",
-      "backups were left untouched:\n", paste(failures, collapse = "\n"), "\n",
+      "An interrupted projectData.arrow save in '", root, "' could not be recovered. The journal and ",
+      "remaining backups are in the named staging directory:\n", paste(failures, collapse = "\n"), "\n",
       "If this package was copied or moved while a save was unfinished, run a writer from the original ",
-      "location so it can recover. Otherwise restore the previous files by hand from '<staging directory>/backup', ",
-      "check inst/projectData/manifest.dcf and the data/ placeholder, then delete the staging directory.",
+      "location so it can recover. Keep the staging directory while resolving the reported problem, ",
+      "then rerun the writer so it can finish recovery.",
       class = "projectData.arrow_recovery_error"
     )
   }

@@ -1,3 +1,24 @@
+# projectData.arrow 0.0.0.9007
+
+## Bug fixes
+
+* Mixed pruning (`write_arrow_manifest(prune_stale = TRUE)`) now handles a
+  retained damaged record with repeated `Loader` fields. R's `read.dcf()` uses
+  the last occurrence, so the temporary validation copy now follows that rule,
+  and a repeated Loader no longer lets a damaged resource's validator run. The
+  manifest written to disk keeps every original line.
+
+* When an interrupted 0.0.0.9006 prune left the manifest absent, the recovery
+  error now names the verified backup (`<stage>/backup/manifest.dcf`) and its
+  destination (`inst/projectData/manifest.dcf`). Copy the backup there, keep the
+  staging directory, and rerun `write_arrow_manifest()` on the package. The
+  writer verifies the restored manifest and cleans up the stage. The generic
+  recovery error no longer tells the user to delete the staging directory.
+
+* The Linux split-filesystem tests keep their mount probe and copied fixture
+  files in temporary directories owned by `withr`, and the child process checks
+  that it loaded the expected adapter before running its test body.
+
 # projectData.arrow 0.0.0.9006
 
 ## Bug fixes
@@ -24,9 +45,8 @@
   filesystem than the package root (`EXDEV`), and it left the manifest absent
   and every later writer failing the same way. On such a layout the prune is now
   refused up front, with the manifest and package unchanged and an explanation.
-  If a 0.0.0.9006 journal was already left behind with the manifest absent, copy
-  `<stage>/backup/manifest.dcf` to `inst/projectData/manifest.dcf` and run any
-  writer to finish recovery.
+  If a 0.0.0.9006 journal was already left behind with the manifest absent, see
+  the recovery steps under 0.0.0.9007.
   
 
 

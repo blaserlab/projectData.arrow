@@ -978,7 +978,10 @@ test_that("a journal from 0.0.0.9006 left with the manifest absent keeps its bac
   # The restore rename fails as it does across filesystems; every writer fails the same way.
   for (i in 1:2) {
     withr::with_options(list(projectData.arrow.fault = list(at = "manifest_restore_rename", mode = "fail")), {
-      expect_error(write_arrow_manifest(s$pkg), class = "projectData.arrow_recovery_error")
+      err <- expect_error(write_arrow_manifest(s$pkg), class = "projectData.arrow_recovery_error")
+      expect_match(conditionMessage(err), backup, fixed = TRUE)
+      expect_match(conditionMessage(err), s$manifest, fixed = TRUE)
+      expect_match(conditionMessage(err), "keep the staging directory, and rerun write_arrow_manifest()", fixed = TRUE)
     })
     expect_false(file.exists(s$manifest))
     expect_identical(read_bytes(backup), s$original)
@@ -988,7 +991,8 @@ test_that("a journal from 0.0.0.9006 left with the manifest absent keeps its bac
   # By hand: copy the backup to the manifest path (a copy works across filesystems)...
   expect_true(file.copy(backup, s$manifest))
   expect_identical(read_bytes(s$manifest), s$original)
-  # ...and run any writer. It finds the manifest already matching its journal and cleans up.
+  # ...keep the stage and rerun the writer. It finds the manifest matching its journal and cleans up.
+  expect_true(dir.exists(stage))
   recover_last(s)
   expect_untouched(s)
 })
@@ -997,46 +1001,91 @@ test_that("a journal from 0.0.0.9006 left with the manifest absent keeps its bac
 # user and mount namespace (unshare -Urm), so no root access is needed. Linux only.
 split_fs_available <- function() {
   if (Sys.info()[["sysname"]] != "Linux" || !nzchar(Sys.which("unshare")) || !nzchar(Sys.which("stat"))) return(FALSE)
-  probe <- processx::run("unshare", c("-Urm", "sh", "-c", "d=$(mktemp -d) && mount -t tmpfs tmpfs \"$d\""),
-                         error_on_status = FALSE)
+  mountpoint <- withr::local_tempdir(tmpdir = split_fs_tmp())
+  probe <- processx::run("unshare", c("-Urm", "mount", "-t", "tmpfs", "tmpfs", mountpoint),
+                         env = c("current", TMPDIR = split_fs_tmp()), error_on_status = FALSE)
   identical(probe$status, 0L)
 }
+
+# Where the harness keeps its temporary directories; tests point it at an owned
+# directory to check that nothing is left behind.
+split_fs_tmp <- function() getOption("projectData.arrow.test_tmp", tempdir())
 
 # Runs `body(pkg, ...)` in a fresh R process whose inst/projectData is on its own
 # filesystem, with the directory's contents carried over. Returns the body's value.
 in_split_fs <- function(pkg, body, args = list()) {
   environment(body) <- globalenv()
-  dir <- withr::local_tempdir()
+  dir <- withr::local_tempdir(tmpdir = split_fs_tmp())
   input <- file.path(dir, "in.rds")
   output <- file.path(dir, "out.rds")
   script <- file.path(dir, "run.R")
-  saveRDS(list(body = body, pkg = pkg, args = args), input)
+  saveRDS(list(body = body, pkg = pkg, args = args, check = check_child_adapter,
+               expected = expected_writer_path()), input)
   writeLines(c(
     "a <- commandArgs(TRUE)",
     "src <- Sys.getenv('PDARROW_SRC')",
     "if (nzchar(src)) pkgload::load_all(src, quiet = TRUE) else library(projectData.arrow)",
     "x <- readRDS(a[1])",
+    "x$check(x$expected)",
     "saveRDS(do.call(x$body, c(list(x$pkg), x$args)), a[2])"
   ), script)
   mount <- paste(
-    'd="$1/inst/projectData"; t=$(mktemp -d) || exit 98',
-    'cp -a "$d/." "$t/" || exit 98',
+    'd="$1/inst/projectData"; t="$2"',
+    'cp -a "$d" "$t" || exit 98',
     'mount -t tmpfs tmpfs "$d" || exit 99',
     'cp -a "$t/." "$d/" || exit 98',
     '[ "$(stat -c %d "$d")" != "$(stat -c %d "$1")" ] || exit 99',
-    'shift; exec "$@"',
+    'shift 2; exec "$@"',
     sep = "; "
   )
   rscript <- file.path(R.home("bin"), "Rscript")
   res <- processx::run(
-    "unshare", c("-Urm", "sh", "-c", mount, "sh", pkg, rscript, script, input, output),
-    env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep), child_env()),
+    "unshare", c("-Urm", "sh", "-c", mount, "sh", pkg, file.path(dir, "fixture"), rscript, script, input, output),
+    env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep), child_env(),
+            TMPDIR = split_fs_tmp()),
     error_on_status = FALSE
   )
   skip_if(res$status %in% c(98L, 99L), "could not set up a separate filesystem at inst/projectData on this runner")
-  if (res$status != 0L) fail(paste0("the split-filesystem child failed: ", res$stderr))
+  if (res$status != 0L) {
+    fail(paste0("the split-filesystem child failed: ", res$stderr))
+    return(invisible(NULL))
+  }
   readRDS(output)
 }
+
+test_that("the split-filesystem harness leaves nothing behind after a successful or failed child", {
+  skip_if_not_installed("callr")
+  skip_if_not_installed("processx")
+  owned <- withr::local_tempdir()
+  withr::local_options(projectData.arrow.test_tmp = owned)
+  available <- split_fs_available()
+  expect_length(list.files(owned, all.files = TRUE, no.. = TRUE), 0L)
+  skip_if_not(available, "unprivileged mount namespaces are not available here")
+  s <- last_record_package()
+
+  ok <- in_split_fs(s$pkg, function(pkg) "projectData.arrow" %in% loadedNamespaces())
+  expect_true(ok)
+  expect_length(list.files(owned, all.files = TRUE, no.. = TRUE), 0L)
+
+  expect_failure(in_split_fs(s$pkg, function(pkg) stop("boom")), "boom")
+  expect_length(list.files(owned, all.files = TRUE, no.. = TRUE), 0L)
+  expect_untouched(s)
+})
+
+test_that("the split-filesystem child must load the expected adapter before its body runs", {
+  skip_if_not_installed("callr")
+  skip_if_not_installed("processx")
+  skip_if_not(split_fs_available(), "unprivileged mount namespaces are not available here")
+  s <- last_record_package()
+  marker <- file.path(withr::local_tempdir(), "ran")
+  ran <- in_split_fs(s$pkg, function(pkg, marker) {
+    file.create(marker)
+    getNamespaceInfo(asNamespace("projectData.arrow"), "path")
+  }, args = list(marker = marker))
+  expect_identical(normalizePath(ran, winslash = "/"), expected_writer_path())
+  expect_error(check_child_adapter(file.path(tempdir(), "elsewhere")), "was expected")
+  expect_true(file.exists(marker))
+})
 
 test_that("on a real split filesystem, pruning the last record is refused and loses nothing", {
   skip_if_not_installed("callr")

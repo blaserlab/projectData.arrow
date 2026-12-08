@@ -709,8 +709,10 @@ test_that("check_descriptor_fields applies the Source and Resource rules", {
   expect_match(check_descriptor_fields(modifyList(ok, list(objects = c("a", "b")))), "Objects must be exactly 'a'")
 })
 
-test_that("mixed pruning runs each healthy validator once and never touches a caller's waiver id", {
-  pkg <- invalid_retained_pkg(identity, names = c("kept", "gone", "ok"))
+test_that("mixed pruning respects the last Loader and runs only the healthy validator once", {
+  pkg <- invalid_retained_pkg(function(txt) {
+    append(txt, "Loader: projectData.arrow::waived", after = match("Resource: kept", txt))
+  }, names = c("kept", "gone", "ok"))
   seen <- register_custom_dataset()
   sentinel_calls <- 0L
   sentinel <- projectData::data_loader(
@@ -725,6 +727,8 @@ test_that("mixed pruning runs each healthy validator once and never touches a ca
   withr::defer(try(projectData::data_loader_remove("projectData.arrow::waived"), silent = TRUE))
   registered <- projectData::data_loaders()
   before <- dcf_record_lines(manifest_text(pkg), "kept")
+  expect_identical(grep("^Loader:", before, value = TRUE),
+                   c("Loader: projectData.arrow::waived", "Loader: projectData.arrow::dataset"))
 
   expect_warning(res <- manifest_quiet(pkg, prune_stale = TRUE), class = "projectData.arrow_skipped")
   expect_equal(res$status[res$resource == "gone"], "removed")
