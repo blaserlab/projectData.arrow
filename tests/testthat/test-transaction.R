@@ -1101,14 +1101,17 @@ test_that("the split-filesystem harness leaves nothing behind after a successful
     in_split_fs(s$pkg, function(pkg, report) {
       scratch <- file.path(tempdir(), "scratch.txt")
       writeLines("left by the child", scratch)
-      writeLines(scratch, report)
+      # Report the canonical path: TMPDIR may reach tempdir() through a symlink.
+      writeLines(normalizePath(scratch, winslash = "/", mustWork = TRUE), report)
       tools::pskill(Sys.getpid(), tools::SIGKILL)
       Sys.sleep(60)
     }, args = list(report = report)),
     "split-filesystem child failed"
   )
   expect_true(file.exists(report))
-  expect_true(startsWith(readLines(report), normalizePath(owned, winslash = "/", mustWork = TRUE)))
+  reported <- readLines(report)
+  expect_true(startsWith(reported, paste0(normalizePath(owned, winslash = "/", mustWork = TRUE), "/")))
+  expect_false(file.exists(reported))
   expect_length(list.files(owned, all.files = TRUE, no.. = TRUE), 0L)
   expect_untouched(s)
 })

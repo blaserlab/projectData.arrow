@@ -1,3 +1,18 @@
+# projectData.arrow 0.0.0.9009
+
+## Bug fixes
+
+* The Linux split-filesystem child's `TMPDIR` is now a directory owned by the
+  parent test, so the child's R session directory is removed even if the child
+  is killed. The killed-child test compares canonical paths, so it also passes
+  when `TMPDIR` is reached through a symlink.
+
+* A wrong-build rejection is now tested inside the child itself.
+
+* The recovery test for an interrupted 0.0.0.9006 prune now runs through a
+  symlink to the package directory. For the recovery instructions, see
+  0.0.0.9008.
+
 # projectData.arrow 0.0.0.9008
 
 ## Bug fixes
@@ -17,10 +32,7 @@
 
 * The Linux split-filesystem tests keep their mount probe and copied fixture
   files in temporary directories owned by `withr`, and the child process checks
-  that it loaded the expected adapter before running its test body. The child's
-  `TMPDIR` is one of those directories, so its R session directory is removed
-  even if the child is killed, and a wrong-build rejection is tested in the
-  child itself.
+  that it loaded the expected adapter before running its test body.
 
 # projectData.arrow 0.0.0.9006
 
