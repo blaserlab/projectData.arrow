@@ -1,17 +1,31 @@
-# projectData.arrow 0.0.0.9009
+# projectData.arrow 0.1.0
 
-## Bug fixes
+First release of the 'projectData' adapter for native Arrow data.
+
+* Loaders `projectData.arrow::dataset` (disk-backed Arrow Dataset) and
+  `projectData.arrow::table` (Arrow Table materialized at first access) serve
+  data from an installed data package on first retrieval, without attaching
+  'arrow' or 'projectData'.
+* Supported formats: Parquet, Arrow IPC files (Feather v2), delimited text,
+  newline-delimited JSON, and, as Tables only, Feather v1 and IPC streams.
+  Hive and directory partitioning are supported.
+* Authoring functions `save_arrow_dataset()` and `write_arrow_manifest()` add a
+  resource to a package source tree and reconcile its manifest, in staged,
+  verified, journaled transactions guarded by a package lock. See
+  `vignette("authoring-arrow-data")`.
+
+## Test history
 
 * The Linux split-filesystem child's `TMPDIR` is now a directory owned by the
   parent test, so the child's R session directory is removed even if the child
   is killed. The killed-child test compares canonical paths, so it also passes
   when `TMPDIR` is reached through a symlink.
-
 * A wrong-build rejection is now tested inside the child itself.
-
 * The recovery test for an interrupted 0.0.0.9006 prune now runs through a
   symlink to the package directory. For the recovery instructions, see
   0.0.0.9008.
+
+Development history follows.
 
 # projectData.arrow 0.0.0.9008
 
