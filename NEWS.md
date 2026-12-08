@@ -1,4 +1,4 @@
-# projectData.arrow 0.0.0.9007
+# projectData.arrow 0.0.0.9008
 
 ## Bug fixes
 
@@ -17,7 +17,10 @@
 
 * The Linux split-filesystem tests keep their mount probe and copied fixture
   files in temporary directories owned by `withr`, and the child process checks
-  that it loaded the expected adapter before running its test body.
+  that it loaded the expected adapter before running its test body. The child's
+  `TMPDIR` is one of those directories, so its R session directory is removed
+  even if the child is killed, and a wrong-build rejection is tested in the
+  child itself.
 
 # projectData.arrow 0.0.0.9006
 
@@ -46,7 +49,7 @@
   and every later writer failing the same way. On such a layout the prune is now
   refused up front, with the manifest and package unchanged and an explanation.
   If a 0.0.0.9006 journal was already left behind with the manifest absent, see
-  the recovery steps under 0.0.0.9007.
+  the recovery steps under 0.0.0.9008.
   
 
 

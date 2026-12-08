@@ -968,19 +968,28 @@ test_that("a writer killed after removing the last manifest is recovered by the 
   expect_untouched(s)
 })
 
-test_that("a journal from 0.0.0.9006 left with the manifest absent keeps its backup and recovers by hand", {
-  skip_if_not_installed("callr")
+# The writer reports canonical paths, so the expected paths are normalized the
+# same way. With `through_link`, the writer is called with a symbolic link to the package.
+expect_manual_recovery_of_9006_journal <- function(through_link = FALSE) {
   s <- last_record_package()
   stage <- kill_prune_after_removal(s)
   # 0.0.0.9006 deleted the manifest outright, so no copy of it was in the stage.
   file.remove(file.path(stage, projectData.arrow:::removed_manifest_name))
   backup <- file.path(stage, "backup", "manifest.dcf")
+  expected_backup <- normalizePath(backup, winslash = "/", mustWork = TRUE)
+  expected_manifest <- file.path(normalizePath(dirname(s$manifest), winslash = "/", mustWork = TRUE),
+                                 basename(s$manifest))
+  target <- s$pkg
+  if (through_link) {
+    target <- file.path(dirname(s$pkg), "alias")
+    expect_true(local_dir_link(s$pkg, target))
+  }
   # The restore rename fails as it does across filesystems; every writer fails the same way.
   for (i in 1:2) {
     withr::with_options(list(projectData.arrow.fault = list(at = "manifest_restore_rename", mode = "fail")), {
-      err <- expect_error(write_arrow_manifest(s$pkg), class = "projectData.arrow_recovery_error")
-      expect_match(conditionMessage(err), backup, fixed = TRUE)
-      expect_match(conditionMessage(err), s$manifest, fixed = TRUE)
+      err <- expect_error(write_arrow_manifest(target), class = "projectData.arrow_recovery_error")
+      expect_match(conditionMessage(err), expected_backup, fixed = TRUE)
+      expect_match(conditionMessage(err), expected_manifest, fixed = TRUE)
       expect_match(conditionMessage(err), "keep the staging directory, and rerun write_arrow_manifest()", fixed = TRUE)
     })
     expect_false(file.exists(s$manifest))
@@ -993,8 +1002,20 @@ test_that("a journal from 0.0.0.9006 left with the manifest absent keeps its bac
   expect_identical(read_bytes(s$manifest), s$original)
   # ...keep the stage and rerun the writer. It finds the manifest matching its journal and cleans up.
   expect_true(dir.exists(stage))
-  recover_last(s)
+  msgs <- capture_messages(expect_error(write_arrow_manifest(target), class = "projectData.arrow_stale_manifest"))
+  expect_match(msgs, "rolled back an interrupted save", all = FALSE)
   expect_untouched(s)
+}
+
+test_that("a journal from 0.0.0.9006 left with the manifest absent keeps its backup and recovers by hand", {
+  skip_if_not_installed("callr")
+  expect_manual_recovery_of_9006_journal()
+})
+
+test_that("the same recovery reports canonical paths when the package is reached through a symbolic link", {
+  skip_if_not_installed("callr")
+  skip_if_no_dir_links()
+  expect_manual_recovery_of_9006_journal(through_link = TRUE)
 })
 
 # A real split layout: inst/projectData is a tmpfs mount inside an unprivileged
@@ -1013,14 +1034,15 @@ split_fs_tmp <- function() getOption("projectData.arrow.test_tmp", tempdir())
 
 # Runs `body(pkg, ...)` in a fresh R process whose inst/projectData is on its own
 # filesystem, with the directory's contents carried over. Returns the body's value.
-in_split_fs <- function(pkg, body, args = list()) {
+# The child must load the adapter at `expected` before the body runs.
+in_split_fs <- function(pkg, body, args = list(), expected = expected_writer_path()) {
   environment(body) <- globalenv()
   dir <- withr::local_tempdir(tmpdir = split_fs_tmp())
   input <- file.path(dir, "in.rds")
   output <- file.path(dir, "out.rds")
   script <- file.path(dir, "run.R")
   saveRDS(list(body = body, pkg = pkg, args = args, check = check_child_adapter,
-               expected = expected_writer_path()), input)
+               expected = expected), input)
   writeLines(c(
     "a <- commandArgs(TRUE)",
     "src <- Sys.getenv('PDARROW_SRC')",
@@ -1042,11 +1064,12 @@ in_split_fs <- function(pkg, body, args = list()) {
   res <- processx::run(
     "unshare", c("-Urm", "sh", "-c", mount, "sh", pkg, file.path(dir, "fixture"), rscript, script, input, output),
     env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep), child_env(),
-            TMPDIR = split_fs_tmp()),
+            # The child's R tempdir lives in `dir`, so it is removed even if the child is killed.
+            TMPDIR = dir),
     error_on_status = FALSE
   )
   skip_if(res$status %in% c(98L, 99L), "could not set up a separate filesystem at inst/projectData on this runner")
-  if (res$status != 0L) {
+  if (!identical(res$status, 0L)) {
     fail(paste0("the split-filesystem child failed: ", res$stderr))
     return(invisible(NULL))
   }
@@ -1070,6 +1093,24 @@ test_that("the split-filesystem harness leaves nothing behind after a successful
   expect_failure(in_split_fs(s$pkg, function(pkg) stop("boom")), "boom")
   expect_length(list.files(owned, all.files = TRUE, no.. = TRUE), 0L)
   expect_untouched(s)
+
+  # A child killed outright runs no cleanup of its own, so its R tempdir must not outlive the helper.
+  skip_if(is_windows())
+  report <- file.path(withr::local_tempdir(), "child-tempfile")
+  expect_failure(
+    in_split_fs(s$pkg, function(pkg, report) {
+      scratch <- file.path(tempdir(), "scratch.txt")
+      writeLines("left by the child", scratch)
+      writeLines(scratch, report)
+      tools::pskill(Sys.getpid(), tools::SIGKILL)
+      Sys.sleep(60)
+    }, args = list(report = report)),
+    "split-filesystem child failed"
+  )
+  expect_true(file.exists(report))
+  expect_true(startsWith(readLines(report), normalizePath(owned, winslash = "/", mustWork = TRUE)))
+  expect_length(list.files(owned, all.files = TRUE, no.. = TRUE), 0L)
+  expect_untouched(s)
 })
 
 test_that("the split-filesystem child must load the expected adapter before its body runs", {
@@ -1085,6 +1126,21 @@ test_that("the split-filesystem child must load the expected adapter before its 
   expect_identical(normalizePath(ran, winslash = "/"), expected_writer_path())
   expect_error(check_child_adapter(file.path(tempdir(), "elsewhere")), "was expected")
   expect_true(file.exists(marker))
+})
+
+test_that("a child that loaded a different build than expected is rejected before its body runs", {
+  skip_if_not_installed("callr")
+  skip_if_not_installed("processx")
+  skip_if_not(split_fs_available(), "unprivileged mount namespaces are not available here")
+  s <- last_record_package()
+  marker <- file.path(withr::local_tempdir(), "ran")
+  wrong <- file.path(withr::local_tempdir(), "some-other-build")
+  expect_failure(
+    in_split_fs(s$pkg, function(pkg, marker) file.create(marker), args = list(marker = marker), expected = wrong),
+    "was expected"
+  )
+  expect_false(file.exists(marker))
+  expect_untouched(s)
 })
 
 test_that("on a real split filesystem, pruning the last record is refused and loses nothing", {
