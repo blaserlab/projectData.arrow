@@ -1,4 +1,4 @@
-# projectData.arrow 0.1.0.9000
+# projectData.arrow 0.1.1
 
 * Manifest records written by `save_arrow_dataset()` and `write_arrow_manifest()`
   now carry `HelpTopic`, defaulting to the object name (Dataset and Table
