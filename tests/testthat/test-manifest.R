@@ -745,3 +745,73 @@ test_that("mixed pruning respects the last Loader and runs only the healthy vali
   expect_identical(manifest_bytes(pkg), first)
   expect_identical(sentinel_calls, 0L)
 })
+
+# ---- HelpTopic ---------------------------------------------------------------
+
+help_topic_lines <- function(pkg) grep("^HelpTopic:", manifest_text(pkg), value = TRUE)
+
+test_that("a new Dataset or Table resource gets its object name as HelpTopic, before any Rd exists", {
+  pkg <- new_pkg()
+  save_quiet(df, "psms", package_dir = pkg)
+  save_quiet(arrow::as_arrow_table(df), "tbl", package_dir = pkg, access = "table")
+  expect_false(dir.exists(file.path(pkg, "man")))
+  expect_equal(help_topic_lines(pkg), c("HelpTopic: psms", "HelpTopic: tbl"))
+})
+
+test_that("reconciliation repairs a missing topic, keeps custom topics, Titles and other adapters", {
+  pkg <- new_pkg()
+  save_quiet(df, "psms", package_dir = pkg)
+  save_quiet(df, "other", package_dir = pkg)
+  path <- file.path(pkg, "inst", "projectData", "manifest.dcf")
+  txt <- readLines(path)
+  txt <- txt[txt != "HelpTopic: psms"]
+  txt <- sub("^HelpTopic: other$", "HelpTopic: custom_page", txt)
+  writeLines("x", file.path(pkg, "inst", "extdata", "seu.rds"))
+  txt <- c(txt, "", "Resource: seu", "Loader: projectData.Seurat::seurat", "Source: extdata/seu.rds",
+           "Objects: seu", "Title: Hand written title", "AdapterPackage: projectData.Seurat")
+  writeLines(txt, path)
+  res <- manifest_quiet(pkg)
+  expect_equal(res$status[res$resource == "psms"], "updated")
+  after <- manifest_text(pkg)
+  expect_true(all(c("HelpTopic: psms", "HelpTopic: custom_page", "Title: Hand written title") %in% after))
+  expect_false("HelpTopic: seu" %in% after)
+  before <- readBin(path, "raw", 1e5)
+  manifest_quiet(pkg)
+  expect_identical(readBin(path, "raw", 1e5), before)
+})
+
+test_that("the default topic resolves to the installed help page without opening the resource", {
+  skip_if_not_installed("callr")
+  work <- withr::local_tempdir()
+  lib <- file.path(work, "lib")
+  src <- demo$demo_source_package(work, "helpFixture")
+  suppressMessages(save_arrow_dataset(df, "psms", package_dir = src))
+  dir.create(file.path(src, "man"))
+  writeLines(c("\\name{psms}", "\\alias{psms}", "\\docType{data}", "\\title{Fixture psms}",
+               "\\description{Fixture.}", "\\keyword{datasets}"), file.path(src, "man", "psms.Rd"))
+  # Start from an older manifest that lacks the topic, then repair it in the source tree.
+  path <- file.path(src, "inst", "projectData", "manifest.dcf")
+  writeLines(setdiff(readLines(path), "HelpTopic: psms"), path)
+  manifest_quiet(src)
+  dir.create(lib)
+  out <- suppressWarnings(system2(file.path(R.home("bin"), "R"),
+    c("CMD", "INSTALL", "--no-test-load", paste0("--library=", shQuote(lib)), shQuote(src)),
+    stdout = TRUE, stderr = TRUE))
+  expect_null(attr(out, "status"))
+  res <- fresh(lib, function() {
+    projectData::data_config(messages = FALSE)
+    projectData::data_attach("helpFixture")
+    info <- projectData::data_info("psms", collection = "helpFixture")
+    via_data_help <- projectData::data_help("psms", collection = "helpFixture")
+    via_utils <- utils::help("psms", package = "helpFixture")
+    list(topic = info$help_topic, same = identical(as.character(via_data_help), as.character(via_utils)),
+         n = length(via_utils),
+         state = projectData::data_catalog()$state[projectData::data_catalog()$exposed_name == "psms"],
+         arrow_loaded = isNamespaceLoaded("arrow"))
+  }, adapter = FALSE)
+  expect_equal(res$topic, "psms")
+  expect_equal(res$n, 1L)
+  expect_true(res$same)
+  expect_equal(res$state, "unopened")
+  expect_false(res$arrow_loaded)
+})

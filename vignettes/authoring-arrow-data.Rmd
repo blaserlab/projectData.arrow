@@ -243,6 +243,14 @@ writeLines(c(
 ), file.path(pkg, "R", "data.R"))
 ```
 
+The manifest record's `HelpTopic` is set to the object name (`psms`) when the
+resource is saved, even before any Rd page exists, so `projectData::data_help()`
+finds the page as soon as your package supplies the matching alias. Roxygen
+generates `\alias{psms}` for the documented object. A data package saved with an
+older version of this adapter can be repaired by running `write_arrow_manifest()`
+in its source tree and reinstalling; an explicit `HelpTopic` you have written is
+kept.
+
 In a real package run `devtools::document()` to generate `man/psms.Rd`. To keep
 this example free of roxygen2, write the equivalent Rd file directly:
 

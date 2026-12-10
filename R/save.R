@@ -242,7 +242,12 @@ save_arrow_dataset <- function(x, name, package_dir = ".", format = NULL, access
 #' recognized placeholder in `data/`, and brings this adapter's records in
 #' `inst/projectData/manifest.dcf` into agreement. Records belonging to other
 #' adapters or written by hand, and descriptive fields such as `Title`, are
-#' preserved. The function is idempotent: a second run leaves the manifest
+#' preserved. A record of this adapter with no `HelpTopic` gets the object name
+#' as its topic, even if no Rd page exists yet; the data package must supply
+#' the matching `\alias{<name>}` (roxygen2 generates it for a documented object). An
+#' explicit nonempty `HelpTopic` is kept. To repair a data package built with an
+#' older version, run this function in its source tree and reinstall.
+#' The function is idempotent: a second run leaves the manifest
 #' byte-for-byte unchanged.
 #'
 #' A record of this adapter whose resource directory or placeholder is missing

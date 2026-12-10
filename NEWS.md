@@ -1,3 +1,16 @@
+# projectData.arrow 0.1.0.9000
+
+* Manifest records written by `save_arrow_dataset()` and `write_arrow_manifest()`
+  now carry `HelpTopic`, defaulting to the object name (Dataset and Table
+  resources alike), so `projectData::data_help()` works for Arrow resources. The
+  default is set even before an Rd page exists; the data package supplies the
+  matching `\alias{}`, which roxygen2 generates for a documented object.
+  Reconciliation fills in a missing or blank topic on existing records of this
+  adapter, and keeps any nonempty topic, hand-written `Title`s and records of other
+  adapters. Existing data packages are repaired by running
+  `write_arrow_manifest()` in the source tree and reinstalling; the payload is
+  not rewritten.
+
 # projectData.arrow 0.1.0
 
 First release of the 'projectData' adapter for native Arrow data.

@@ -181,10 +181,13 @@ canonical_location_problem <- function(root, resource) {
 
 # ---- planning --------------------------------------------------------------------
 
+# `HelpTopic` defaults to the object name, which is the alias projectData's
+# data_help() looks up. It is set even when no Rd page exists yet: the data package
+# supplies the matching `\alias{<name>}` (roxygen does so for a documented object).
 desired_descriptor <- function(resource, access) {
   list(
     resource = resource, loader = loader_ids[[access]], source = paste0("extdata/", resource, resource_suffix),
-    objects = resource, recorded_class = recorded_classes[[access]],
+    objects = resource, help_topic = resource, recorded_class = recorded_classes[[access]],
     adapter = list(package = "projectData.arrow", export = "projectData_loaders")
   )
 }
@@ -192,7 +195,11 @@ desired_descriptor <- function(resource, access) {
 update_descriptor <- function(current, desired) {
   new <- current
   for (f in c("loader", "source", "objects", "recorded_class", "adapter")) new[[f]] <- desired[[f]]
-  for (f in c("title", "help_topic")) new[[f]] <- new[[f]][1L]
+  new$title <- new$title[1L]
+  # An explicit nonempty topic is the author's and is kept, even when it differs
+  # from the object name; only a missing or blank one is filled in.
+  topic <- new$help_topic[1L]
+  new$help_topic <- if (is.na(topic) || !nzchar(trimws(topic))) desired$help_topic else topic
   new
 }
 

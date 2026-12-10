@@ -30,7 +30,12 @@ Scans \verb{inst/extdata/*.pdarrow} for valid, marked resources that have a
 recognized placeholder in \verb{data/}, and brings this adapter's records in
 \code{inst/projectData/manifest.dcf} into agreement. Records belonging to other
 adapters or written by hand, and descriptive fields such as \code{Title}, are
-preserved. The function is idempotent: a second run leaves the manifest
+preserved. A record of this adapter with no \code{HelpTopic} gets the object name
+as its topic, even if no Rd page exists yet; the data package must supply
+the matching \verb{\\alias\{<name>\}} (roxygen2 generates it for a documented object). An
+explicit nonempty \code{HelpTopic} is kept. To repair a data package built with an
+older version, run this function in its source tree and reinstall.
+The function is idempotent: a second run leaves the manifest
 byte-for-byte unchanged.
 }
 \details{
